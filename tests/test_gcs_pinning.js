@@ -97,7 +97,10 @@ test('allowlist: a non-allowlisted source never reaches the drone and cannot ste
         // the attacker did not become socket2's peer
         assert.deepStrictEqual(await fn_telemetryTo(v_env, [v_good, v_evil], 'hb-1'), [true, false]);
 
-        assert.deepStrictEqual(v_env.row().pinned, { gcs: { policy: 'allowlist', mode: 'allowlist', allowlist: ['127.0.0.1'], ip: '127.0.0.1' } });
+        assert.deepStrictEqual(v_env.row().pinned, {
+            gcs: { policy: 'allowlist', mode: 'allowlist', allowlist: ['127.0.0.1'], ip: '127.0.0.1' },
+            unit: { mode: 'open' }
+        });
     } finally {
         await v_env.stop();
     }
@@ -214,7 +217,7 @@ test('open: last-sender behaviour identical to the built-in proxy', async functi
         assert.strictEqual(await fn_reachesDrone(v_env, v_a, 'cmd-x'), false, 'old drone no longer receives');
         assert.ok(await h.fn_waitFor(function () { return v_drone2.m_inbox.includes('cmd-x'); }));
 
-        assert.deepStrictEqual(v_env.row().pinned, { gcs: { policy: 'open', mode: 'open' } });
+        assert.deepStrictEqual(v_env.row().pinned, { gcs: { policy: 'open', mode: 'open' }, unit: { mode: 'open' } });
         assert.strictEqual(v_env.rejected().gcs_not_allowed + v_env.rejected().gcs_unpinned, 0);
     } finally {
         await v_env.stop();
