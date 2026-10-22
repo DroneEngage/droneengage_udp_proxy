@@ -9,9 +9,18 @@ and drives this server over an S2S-authenticated wss link.
 
 Design: `droneengage_server/wiki/UdpRelayServer.md` (epic GL-0059).
 
-**Status:** this repo has the data plane (pair engine) only. The wss control
-API and S2S auth come in TASK-51. They will plug in at the `TODO(TASK-51)` in
-`src/server.js`.
+**Status:** the data plane (pair engine, TASK-50) and the S2S-authenticated
+wss control API with owner lifecycle (TASK-51) are in. GCS pinning, the unit
+token and lease persistence come in later tasks.
+
+| File | Role |
+|---|---|
+| `src/server.js` | entry point: config, kernel buffer check, engine, control server |
+| `src/relay_pairs.js` | pair engine (`RelayPairs`) |
+| `src/control_server.js` | wss control API (`ControlServer`) |
+| `src/js_s2s_auth.js` | S2S handshake, ported from droneengage_storage_server |
+| `src/js_config.js` | `server.config` + `server.config.local` loader |
+| `src/js_kernel_buffers.js` | `checkAndFixKernelBuffers` |
 
 ## How it works
 
@@ -60,6 +69,69 @@ pairs.on('recreated', ({ account, unit, owner, reason, ready }) => {});
   recreating it first if it isn't ready.
 - Different ports close the old pair and open a new one.
 
+## Control API
+
+Comm servers connect over wss to `server_ip:server_port`. The protocol is the
+storage server's.
+
+**Handshake.** Every connection has to authenticate first, including ones
+from localhost:
+
+1. The relay sends `{s2s_auth:"challenge", nonce, method}`.
+2. The peer answers `{s2s_auth:"response", id:<server_id>, sig}`. With
+   `s2s_cert_enabled: true`, `sig` is an Ed25519 signature of the nonce,
+   checked against `s2s_trusted_server_keys[id]`. Otherwise it's
+   `HMAC-SHA256(nonce, shared secret)`.
+3. The relay replies `{type:"auth_success", relay_id}`.
+
+A bad answer, a request sent before authenticating, or no answer within 8 s
+closes the connection with code 1008.
+
+**Messages.** A request is `{mt, ms, rid}`. A reply is
+`{mt, ms, success, rid, error?, timestamp}`. Pushes have no `rid`.
+
+| `mt` | `ms` | Reply `ms` | Who |
+|---|---|---|---|
+| `open` | `account, group, unit, req{p1,p2}`, plus any extra fields (`cap`, `gcs_ips`, …), which are passed to the pair policy hook | `{en, socket1, socket2, pair_id, relay_id, ...hook fields (e.g. tk)}`; errors `no_ports`, `not_owner`, `bad_request` | any peer; the opener becomes the owner |
+| `close` | `account, unit` | `{en:false}` (idempotent) | owner only |
+| `unit_offline` / `unit_online` | `account, unit` | `{applied}` | owner only |
+| `sync` | `units: [{account, unit}]` or bare unit names | `{kept[], dropped[]}` | the owner's own pairs |
+| `block` | `account, unit, blocked` | `{applied}` | any peer |
+| `list` | `account?` | `{relay_id, pairs[]}` | any peer |
+| `stats` | — | `{relay_id, pairs, ports_free, rejected{...}}` | any peer |
+
+| Push | `ms` |
+|---|---|
+| `closed` | `{account, unit, owner, reason}`, where `reason` is `idle`, `recreate_failed`, `admin_close` or `owner_lost` |
+| `changed` | `{account, unit, owner, socket1, socket2}`, for when a pair's ports change (TASK-56) |
+
+Pushes go to every authenticated peer and carry `owner`. Each comm server
+acts on its own pairs.
+
+**Ownership and lifecycle:**
+
+- The authenticated `server_id` that opens a pair owns it. Errors from
+  owner-only requests by anyone else are `not_owner`.
+- Another peer can take a unit over only once the owner's link is gone or
+  the unit is offline.
+- When the owner's last link drops, its pairs keep forwarding for
+  `owner_grace_s`, then close with `owner_lost`.
+- After reconnecting, the owner sends `sync` with its online units.
+  Listed units stay online. Its other pairs are marked offline and idle out
+  after `idle_timeout_s`.
+
+**Secrets and certificates:**
+
+- **Shared-secret mode** (the default): the secret comes from the env var
+  `de_s2s_shared_secret`, or from the `s2s_shared_secret_file` file, which is
+  generated on first start with mode 600. The relay refuses to start when no
+  secret is configured, or when the secret is a placeholder or shorter than
+  16 characters. Comm servers need the same secret.
+- **TLS:** with `enable_SSL`, the cert and key files must exist, or the relay
+  refuses to start. For development, copy
+  `droneengage_storage_server/ssl_local/ssl_airgap/` to `./ssl_local/`, which
+  is gitignored.
+
 ## Configuration
 
 `server.config` is JSON with comments and holds the shipped defaults. Put
@@ -70,9 +142,12 @@ exposed as `global.m_serverconfig.m_configuration`.
 | Key | Default | Meaning |
 |---|---|---|
 | `server_id` | `"DE_UdpRelay_1"` | identity; stored as the pair `owner` by the broker |
-| `server_ip`, `server_port` | `"0.0.0.0"`, `9100` | control API (TASK-51) |
-| `enable_SSL`, `ssl_key_file`, `ssl_cert_file`, `ca_cert_path`, `allow_fake_SSL` | `true`, `./ssl_local/ssl_airgap/…`, `true` | control API TLS (TASK-51) |
-| `s2s_cert_enabled`, `s2s_trusted_server_keys`, `s2s_shared_secret_file` | `false`, `{}`, `"./s2s_shared_secret.key"` | S2S auth (TASK-51) |
+| `server_ip`, `server_port` | `"0.0.0.0"`, `9100` | control API bind |
+| `enable_SSL`, `ssl_key_file`, `ssl_cert_file` | `true`, `./ssl_local/ssl_airgap/domain.{key,crt}` | control API TLS (wss); missing files = refuse to start |
+| `ca_cert_path`, `allow_fake_SSL` | `./ssl_local/ssl_airgap/root.crt`, `true` | kept for parity with the other servers; the relay only accepts connections |
+| `s2s_cert_enabled` | `false` | `true`: Ed25519 challenge; `false`: shared-secret HMAC |
+| `s2s_trusted_server_keys` | `{}` | cert mode: `{ "<server_id>": "./ssl_local/<id>_public.pem" }` |
+| `s2s_shared_secret_file` | `"./s2s_shared_secret.key"` | secret mode; or env `de_s2s_shared_secret`; min 16 chars |
 | `udp_bind_ip` | `"0.0.0.0"` | relay sockets bind address |
 | `public_host` | `"127.0.0.1"` | address announced to clients when `udp_bind_ip` is `0.0.0.0` |
 | `udp_port_range` | `[40000, 40999]` | inclusive; relay sockets are bound only inside it |
@@ -80,7 +155,7 @@ exposed as `global.m_serverconfig.m_configuration`.
 | `udp_buffer_bytes` | `4194304` | SO_RCVBUF/SO_SNDBUF per socket; also checked against `rmem_max`/`wmem_max` at start |
 | `idle_timeout_s` | `300` | idle time after which an offline unit's pair is closed |
 | `reaper_interval_s` | `60` | reaper period |
-| `owner_grace_s` | `120` | reserved (owner reconnect grace, later task) |
+| `owner_grace_s` | `120` | how long an owner's pairs keep forwarding after its control link drops |
 | `state_file` | `""` | reserved |
 | `require_unit_token`, `gcs_peer_policy` | `false`, `"open"` | reserved (policy hook, later tasks) |
 | `max_pps_per_socket`, `max_bps_per_socket` | `2000`, `4000000` | inbound rate limits per socket, 0 = off |
@@ -95,7 +170,11 @@ the `/etc/sysctl.conf` line to apply.
 
 ## Run / test
 
-Requires Node.js ≥ 18. There are no npm dependencies.
+Requires Node.js ≥ 18. The only dependency is `ws`.
+
+```bash
+npm install
+```
 
 ```bash
 npm start
@@ -105,5 +184,6 @@ npm start
 npm test
 ```
 
-The tests use `node:test` with real UDP sockets on 127.0.0.1 and an injected
-fake clock.
+The tests (`tests/test_pairs.js`, `tests/test_control.js`, `tests/test_s2s_auth.js`)
+use `node:test` with real UDP and WebSocket sockets on 127.0.0.1 and an
+injected fake clock.
