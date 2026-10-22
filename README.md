@@ -10,8 +10,8 @@ and drives this server over an S2S-authenticated wss link.
 Design: `droneengage_server/wiki/UdpRelayServer.md` (epic GL-0059).
 
 **Status:** the data plane (pair engine, TASK-50), the S2S-authenticated wss
-control API with owner lifecycle (TASK-51), GCS-side peer pinning (TASK-53)
-and the unit-side token (TASK-55) are in. Lease persistence comes later.
+control API with owner lifecycle (TASK-51), GCS-side peer pinning (TASK-53),
+the unit-side token (TASK-55) and lease persistence (TASK-56) are in.
 
 | File | Role |
 |---|---|
@@ -20,7 +20,8 @@ and the unit-side token (TASK-55) are in. Lease persistence comes later.
 | `src/control_server.js` | wss control API (`ControlServer`) |
 | `src/gcs_policy.js` | default per-pair policy: GCS-side pinning (`gcs_peer_policy`) and the unit token |
 | `src/js_s2s_auth.js` | S2S handshake, ported from droneengage_storage_server |
-| `src/js_config.js` | `server.config` + `server.config.local` loader |
+| `src/state_store.js` | atomic lease persistence (`state_file`) |
+| `src/js_config.js` | `server.config` + `server.config.local` loader, or `--config=<file>` |
 | `src/js_kernel_buffers.js` | `checkAndFixKernelBuffers` |
 
 ## How it works
@@ -101,6 +102,29 @@ socket1 is our own code (de_mavlink), so it can carry a secret:
   `en:false` and error `token_required`.
 - `peer_reset {side: 'unit'}` clears the pin until the next valid hello.
 - `list` rows show it in `pinned.unit = {mode: 'token'|'open', ip?, port?}`.
+
+### Leases across restarts (`state_file`)
+
+With `state_file` set (for example `./data/leases.json`; empty means
+in-memory only), every change to a pair is saved. That covers open, close,
+block, owner, the GCS allowlist and pins, and the unit token and pin. The
+file is written atomically (temp file, fsync, rename), so a crash mid-write
+leaves the previous complete file. It is mode 600, because it holds unit
+tokens.
+
+On start the relay re-binds every saved lease:
+
+- **Same ports:** each lease gets its saved ports when they are free and in
+  range. Its pins come back as the pinned peers, so traffic flows right away,
+  and its token keeps working for de_mavlink's hellos.
+- **Awaiting its owner:** each lease then waits up to `owner_grace_s` for its
+  owner comm server to reconnect and `sync`, and closes with `owner_lost`
+  otherwise.
+- **Moved ports:** a lease whose port was taken gets a new one. Its owner
+  receives a `changed` push with the new sockets right after it
+  re-authenticates, and the comm server sends the unit an unsolicited 9008.
+
+A stopped relay keeps the file, so the next start restores from it.
 
 ### Open semantics
 
@@ -200,7 +224,7 @@ exposed as `global.m_serverconfig.m_configuration`.
 | `idle_timeout_s` | `300` | idle time after which an offline unit's pair is closed |
 | `reaper_interval_s` | `60` | reaper period |
 | `owner_grace_s` | `120` | how long an owner's pairs keep forwarding after its control link drops |
-| `state_file` | `""` | reserved |
+| `state_file` | `""` | lease file (e.g. `./data/leases.json`, relative to the repo); empty = in-memory only |
 | `gcs_peer_policy` | `"open"` in the shipped file; `allowlist_then_tofu` when unset | GCS-side pinning, see above |
 | `require_unit_token` | `false` | `true`: refuse units that don't advertise `cap: ["tk"]` (`token_required`) |
 | `max_pps_per_socket`, `max_bps_per_socket` | `2000`, `4000000` | inbound rate limits per socket, 0 = off |
@@ -223,6 +247,14 @@ npm install
 
 ```bash
 npm start
+```
+
+To run with a config file other than `server.config` (for example from the
+simulator), pass `--config=<file>`. A `<file>.local` next to it is merged on
+top.
+
+```bash
+node src/server.js --config=/path/to/relay.config
 ```
 
 ```bash
