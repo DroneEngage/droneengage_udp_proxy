@@ -9,8 +9,9 @@
  * hook. The default policy (gcs_policy.js) keeps js_udp_proxy.js's
  * last-sender behaviour on socket1 and pins socket2 per gcs_peer_policy.
  *
- * A hook returns 'forward', or anything else to drop; a string other than
- * 'drop' names the rejected.<reason> counter (e.g. gcs_not_allowed).
+ * A hook returns 'forward'; 'consume' (handled, e.g. a DEU1 hello: not
+ * forwarded, not counted); or anything else to drop, where a string other
+ * than 'drop' names the rejected.<reason> counter (e.g. gcs_not_allowed).
  *
  * Pairs are keyed by (account, unit).
  *
@@ -22,7 +23,7 @@
 const dgram = require('dgram');
 const crypto = require('crypto');
 const EventEmitter = require('events');
-const { fn_createGcsPolicy } = require('./gcs_policy.js');
+const { fn_createGcsPolicy, fn_wantsToken, CONST_CONSUME } = require('./gcs_policy.js');
 
 const CONST_HOOK_FORWARD = 'forward';
 const CONST_HOOK_DROP = 'drop';
@@ -162,7 +163,8 @@ class RelayPairs extends EventEmitter {
         this.m_lost_owners = new Map();  // owner -> time its control link was lost
         this.m_rejected = {
             rate_limit: 0, policy: 0, blocked: 0, no_peer: 0, no_ports: 0,
-            gcs_not_allowed: 0, gcs_unpinned: 0
+            gcs_not_allowed: 0, gcs_unpinned: 0, unit_unpinned: 0, unit_bad_hello: 0,
+            token_required: 0
         };
         this.m_reaper_timer = null;
         this.m_last_tick = 0;
@@ -345,6 +347,12 @@ class RelayPairs extends EventEmitter {
         const v_p1 = this.fn_normaliseRequestedPort(v_req.p1);
         const v_p2 = this.fn_normaliseRequestedPort(v_req.p2);
         const v_opts = p_params.opts || {};
+
+        // require_unit_token: units that can't carry the token (old de_mavlink) are refused
+        if (this.m_config.require_unit_token === true && !fn_wantsToken(v_opts)) {
+            this.m_rejected.token_required += 1;
+            return { en: false, error: 'token_required' };
+        }
 
         let v_pair = this.m_pairs.get(p_key);
         if (v_pair !== undefined) {
@@ -549,6 +557,7 @@ class RelayPairs extends EventEmitter {
             this.m_log('policy hook error: ' + e.message);
             v_verdict = CONST_HOOK_DROP;
         }
+        if (v_verdict === CONST_CONSUME) return;
         if (v_verdict !== CONST_HOOK_FORWARD) {
             const v_reason = (typeof v_verdict === 'string' && v_verdict !== CONST_HOOK_DROP && v_verdict.length > 0)
                 ? v_verdict : 'policy';
