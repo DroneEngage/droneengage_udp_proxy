@@ -4,3 +4,5 @@ logs/
 data/
 *.key
 *.pem
+ssl_local/
+s2s_shared_secret.key

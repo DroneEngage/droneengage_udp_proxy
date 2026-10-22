@@ -3,14 +3,15 @@
 /**
  * DroneEngage UDP relay server entry point.
  *
- * Data plane only for now: loads the configuration, checks kernel UDP buffer
- * limits and creates the pair engine. The wss control API (S2S-authenticated
- * link from droneengage_server) arrives in TASK-51.
+ * Loads the configuration, checks kernel UDP buffer limits, creates the pair
+ * engine and starts the S2S-authenticated wss control API that comm servers
+ * use to open and manage pairs.
  */
 
 const c_config = require('./js_config.js');
 const c_kernelBuffers = require('./js_kernel_buffers.js');
 const { RelayPairs } = require('./relay_pairs.js');
+const { ControlServer } = require('./control_server.js');
 
 
 function fn_log(p_text) {
@@ -19,7 +20,7 @@ function fn_log(p_text) {
 }
 
 
-function fn_main() {
+async function fn_main() {
     const v_config = c_config.fn_loadConfig();
 
     fn_log('DroneEngage UDP relay ' + v_config.server_id + ' starting');
@@ -38,17 +39,28 @@ function fn_main() {
     fn_log('udp_port_range ' + JSON.stringify(v_config.udp_port_range)
         + ' bind ' + v_config.udp_bind_ip + ' public_host ' + v_config.public_host);
 
-    // TODO(TASK-51): start src/control_server.js here, e.g.
-    //   require('./control_server.js').fn_startControlServer(v_config, v_pairs);
-    // Until then nothing holds the event loop open (the reaper timer is
-    // unref'd), so keep the process alive explicitly.
-    const v_keepAlive = setInterval(function () {}, 1 << 30);
+    if (v_config.allow_fake_SSL === true) {
+        fn_log('ATTENTION: allow_fake_SSL is true — use self-signed certificates only on trusted networks');
+    }
+
+    const v_control = new ControlServer(v_config, v_pairs, { log: fn_log });
+    let v_port;
+    try {
+        v_port = await v_control.start();
+    } catch (e) {
+        fn_log('ERROR: control server cannot start (fail closed): ' + e.message);
+        v_pairs.shutdown();
+        process.exit(1);
+    }
+    fn_log('control API ' + (v_config.enable_SSL === true ? 'wss' : 'ws') + '://'
+        + v_config.server_ip + ':' + v_port + ' (S2S '
+        + (v_config.s2s_cert_enabled === true ? 'Ed25519' : 'shared-secret HMAC') + ')');
 
     const fn_stop = function (p_signal) {
         fn_log('received ' + p_signal + ', shutting down');
-        clearInterval(v_keepAlive);
         v_pairs.shutdown();
-        process.exit(0);
+        v_control.stop().then(function () { process.exit(0); });
+        setTimeout(function () { process.exit(0); }, 2000).unref();
     };
     process.on('SIGINT', fn_stop);
     process.on('SIGTERM', fn_stop);

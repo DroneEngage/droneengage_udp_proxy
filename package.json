@@ -5,11 +5,14 @@
     "main": "src/server.js",
     "scripts": {
         "start": "node src/server.js",
-        "test": "node --test tests/test_pairs.js"
+        "test": "node --test tests/test_pairs.js tests/test_control.js tests/test_s2s_auth.js"
     },
     "engines": {
         "node": ">=18"
     },
     "license": "UNLICENSED",
-    "private": true
+    "private": true,
+    "dependencies": {
+        "ws": "^8.22.0"
+    }
 }
