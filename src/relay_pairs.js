@@ -18,11 +18,18 @@
  * Events:
  *   'closed'    {account, unit, owner, reason}  reason: idle | recreate_failed | admin_close | owner_lost
  *   'recreated' {account, unit, owner, reason, ready}  reason: suspend | not_ready | manual
+ *   'changed'   {account, unit, owner, socket1, socket2}  a restored lease got new ports;
+ *               emitted when its owner is back (ownerBack)
+ *
+ * With a state store (state_file) every change to a pair's lease is saved,
+ * and restore() re-binds the saved leases on start (§2.5).
  */
 
 const dgram = require('dgram');
 const crypto = require('crypto');
+const path = require('path');
 const EventEmitter = require('events');
+const { StateStore } = require('./state_store.js');
 const { fn_createGcsPolicy, fn_wantsToken, CONST_CONSUME } = require('./gcs_policy.js');
 
 const CONST_HOOK_FORWARD = 'forward';
@@ -126,9 +133,10 @@ class RelayPairs extends EventEmitter {
 
     /**
      * @param p_config  the m_configuration object (see server.config)
-     * @param p_deps    {now, hookFactory, log}
+     * @param p_deps    {now, hookFactory, log, stateStore}
      *                  now():       ms clock, injectable for tests
-     *                  hookFactory(ctx, opts) -> {hook(side, rinfo, buf), reply}
+     *                  hookFactory(ctx, opts) -> {hook(side, rinfo, buf), reply, export?, import?}
+     *                  stateStore:  StateStore; default from config.state_file (empty = none)
      */
     constructor(p_config, p_deps) {
         super();
@@ -161,6 +169,11 @@ class RelayPairs extends EventEmitter {
         this.m_port_cursor = this.m_port_lo;
         this.m_locks = new Map();        // key -> promise tail, serialises open/recreate per key
         this.m_lost_owners = new Map();  // owner -> time its control link was lost
+        this.m_pending_changed = new Map();  // owner -> Set of keys whose ports moved at restore
+        this.m_store = v_deps.stateStore || null;
+        if (this.m_store === null && typeof v_cfg.state_file === 'string' && v_cfg.state_file.length > 0) {
+            this.m_store = new StateStore(path.resolve(__dirname, '..', v_cfg.state_file), this.m_log);
+        }
         this.m_rejected = {
             rate_limit: 0, policy: 0, blocked: 0, no_peer: 0, no_ports: 0,
             gcs_not_allowed: 0, gcs_unpinned: 0, unit_unpinned: 0, unit_bad_hello: 0,
@@ -169,6 +182,7 @@ class RelayPairs extends EventEmitter {
         this.m_reaper_timer = null;
         this.m_last_tick = 0;
         this.m_reaping = false;
+        this.m_restoring = false;
         this.m_shutdown = false;
     }
 
@@ -205,6 +219,7 @@ class RelayPairs extends EventEmitter {
         const v_pair = this.m_pairs.get(fn_pairKey(p_account, p_unit));
         if (v_pair === undefined) return { applied: false };
         v_pair.m_blocked = p_blocked === true;
+        this.fn_persist();
         return { applied: true };
     }
 
@@ -235,6 +250,20 @@ class RelayPairs extends EventEmitter {
 
     ownerBack(p_owner) {
         this.m_lost_owners.delete(p_owner);
+        const v_moved = this.m_pending_changed.get(p_owner);
+        if (v_moved === undefined) return;
+        this.m_pending_changed.delete(p_owner);
+        v_moved.forEach((p_key) => {
+            const v_pair = this.m_pairs.get(p_key);
+            if (v_pair === undefined || v_pair.m_owner !== p_owner) return;
+            this.emit('changed', {
+                account: v_pair.m_account,
+                unit: v_pair.m_unit,
+                owner: v_pair.m_owner,
+                socket1: this.fn_socketConfig(v_pair.m_sides[0]),
+                socket2: this.fn_socketConfig(v_pair.m_sides[1])
+            });
+        });
     }
 
 
@@ -371,6 +400,7 @@ class RelayPairs extends EventEmitter {
                 if (p_params.group !== undefined) v_pair.m_group = p_params.group;
                 v_pair.m_online = true;
                 v_pair.m_last_access = this.m_now();
+                this.fn_persist();
                 return this.fn_openReply(v_pair);
             }
             // different ports: replace the pair
@@ -395,36 +425,143 @@ class RelayPairs extends EventEmitter {
             return { en: false, error: 'shutdown' };
         }
 
+        v_pair = this.fn_createPair(p_key, p_params, v_port1, v_port2, v_opts, null);
+        this.fn_persist();
+        this.m_log('pair opened ' + p_params.account + '/' + p_params.unit
+            + ' ' + v_port1.m_port + '<->' + v_port2.m_port);
+        return this.fn_openReply(v_pair);
+    }
+
+
+    /**
+     * Builds, wires and registers a pair on two bound sockets. p_lease
+     * (restore) carries the saved pair_id/created/blocked/policy state.
+     */
+    fn_createPair(p_key, p_params, p_bound1, p_bound2, p_opts, p_lease) {
         const v_now = this.m_now();
-        v_pair = {
+        const v_lease = p_lease || {};
+        const v_pair = {
             m_key: p_key,
             m_account: p_params.account,
             m_group: p_params.group,
             m_unit: p_params.unit,
             m_owner: p_params.owner,
-            m_pair_id: crypto.randomBytes(8).toString('hex'),
-            m_created: v_now,
+            m_pair_id: (typeof v_lease.pair_id === 'string') ? v_lease.pair_id : crypto.randomBytes(8).toString('hex'),
+            m_created: Number.isFinite(v_lease.created) ? v_lease.created : v_now,
             m_last_access: v_now,
             m_online: true,
-            m_blocked: false,
+            m_blocked: v_lease.blocked === true,
             m_ready: true,
-            m_sides: [new CRelaySide(1, v_port1.m_port), new CRelaySide(2, v_port2.m_port)],
+            m_sides: [new CRelaySide(1, p_bound1.m_port), new CRelaySide(2, p_bound2.m_port)],
             m_hook: null,
             m_policy: null,
             m_reply: {}
         };
-        const v_policy = this.m_hookFactory(this.fn_hookContext(v_pair), v_opts) || {};
+        const v_policy = this.m_hookFactory(this.fn_hookContext(v_pair), p_opts) || {};
         v_pair.m_hook = typeof v_policy.hook === 'function' ? v_policy.hook : fn_defaultHookFactory(this.fn_hookContext(v_pair)).hook;
         v_pair.m_reply = v_policy.reply || {};
         v_pair.m_policy = v_policy;
+        if (v_lease.policy && typeof v_policy.import === 'function') v_policy.import(v_lease.policy);
 
-        this.fn_attachSocket(v_pair, v_pair.m_sides[0], v_port1.m_sock);
-        this.fn_attachSocket(v_pair, v_pair.m_sides[1], v_port2.m_sock);
+        this.fn_attachSocket(v_pair, v_pair.m_sides[0], p_bound1.m_sock);
+        this.fn_attachSocket(v_pair, v_pair.m_sides[1], p_bound2.m_sock);
         this.m_pairs.set(p_key, v_pair);
         this.fn_startReaper();
-        this.m_log('pair opened ' + p_params.account + '/' + p_params.unit
-            + ' ' + v_port1.m_port + '<->' + v_port2.m_port);
-        return this.fn_openReply(v_pair);
+        return v_pair;
+    }
+
+
+    // ------------------------------------------------------------------
+    // state_file
+    // ------------------------------------------------------------------
+
+    fn_leases() {
+        const v_leases = [];
+        this.m_pairs.forEach(function (p_pair) {
+            v_leases.push({
+                account: p_pair.m_account,
+                group: p_pair.m_group,
+                unit: p_pair.m_unit,
+                owner: p_pair.m_owner,
+                p1: p_pair.m_sides[0].m_port,
+                p2: p_pair.m_sides[1].m_port,
+                blocked: p_pair.m_blocked,
+                created: p_pair.m_created,
+                pair_id: p_pair.m_pair_id,
+                policy: (p_pair.m_policy && typeof p_pair.m_policy.export === 'function') ? p_pair.m_policy.export() : null
+            });
+        });
+        return v_leases;
+    }
+
+
+    /**
+     * Saves every lease (no-op without a state store, while restoring, or
+     * after shutdown, which must keep the file for the next start).
+     */
+    fn_persist() {
+        if (this.m_store === null || this.m_restoring === true || this.m_shutdown) return;
+        try {
+            this.m_store.save(this.fn_leases());
+        } catch (e) {
+            this.m_log('state file write failed: ' + e.message);
+        }
+    }
+
+
+    /**
+     * Re-binds the saved leases (state_file) on start. Each lease gets its
+     * saved ports when they are free and inside the range, otherwise new
+     * ones; its owner then has owner_grace_s to come back and sync, and a
+     * lease whose ports moved is announced with 'changed' when it does.
+     * @returns Promise of {restored, moved, dropped}
+     */
+    async restore() {
+        const v_result = { restored: 0, moved: 0, dropped: 0 };
+        if (this.m_store === null) return v_result;
+        const v_leases = this.m_store.load();
+        this.m_restoring = true;
+        try {
+            for (const v_lease of v_leases) {
+                if (v_lease === null || typeof v_lease !== 'object'
+                    || v_lease.account === undefined || v_lease.unit === undefined) continue;
+                const v_key = fn_pairKey(v_lease.account, v_lease.unit);
+                if (this.m_pairs.has(v_key)) continue;
+
+                const fn_bindSaved = async (p_port) => {
+                    const v_port = fn_toPort(p_port);
+                    if (v_port !== 0 && this.fn_inRange(v_port) && !this.m_used_ports.has(v_port)) {
+                        const v_res = await this.fn_tryBind(v_port);
+                        if (v_res !== null) return v_res;
+                    }
+                    return this.fn_allocAndBind(0);
+                };
+                const v_b1 = await fn_bindSaved(v_lease.p1);
+                const v_b2 = (v_b1 === null) ? null : await fn_bindSaved(v_lease.p2);
+                if (v_b1 === null || v_b2 === null) {
+                    if (v_b1 !== null) this.fn_releasePort(v_b1.m_port, v_b1.m_sock);
+                    v_result.dropped += 1;
+                    this.m_log('lease ' + v_lease.account + '/' + v_lease.unit + ' dropped: no ports');
+                    continue;
+                }
+                const v_params = { account: v_lease.account, group: v_lease.group, unit: v_lease.unit, owner: v_lease.owner };
+                this.fn_createPair(v_key, v_params, v_b1, v_b2, {}, v_lease);
+                v_result.restored += 1;
+
+                if (v_b1.m_port !== v_lease.p1 || v_b2.m_port !== v_lease.p2) {
+                    v_result.moved += 1;
+                    if (!this.m_pending_changed.has(v_lease.owner)) this.m_pending_changed.set(v_lease.owner, new Set());
+                    this.m_pending_changed.get(v_lease.owner).add(v_key);
+                    this.m_log('lease ' + v_lease.account + '/' + v_lease.unit + ' moved to ' + v_b1.m_port + '<->' + v_b2.m_port);
+                }
+                // awaiting its owner: closes with owner_lost unless the owner syncs in time
+                this.ownerLost(v_lease.owner);
+            }
+        } finally {
+            this.m_restoring = false;
+        }
+        this.fn_persist();
+        return v_result;
     }
 
 
@@ -442,6 +579,7 @@ class RelayPairs extends EventEmitter {
         if (this.m_pairs.get(p_pair.m_key) !== p_pair) return;
         this.m_pairs.delete(p_pair.m_key);
         this.fn_releasePair(p_pair);
+        this.fn_persist();
         this.m_log('pair closed ' + p_pair.m_account + '/' + p_pair.m_unit + ' reason ' + p_reason);
         this.emit('closed', {
             account: p_pair.m_account,
@@ -604,6 +742,7 @@ class RelayPairs extends EventEmitter {
             unit: p_pair.m_unit,
             pair_id: p_pair.m_pair_id,
             getOwner: function () { return p_pair.m_owner; },
+            notifyChange: () => this.fn_persist(),
             getPeer: function (p_side) {
                 const v_peer = p_pair.m_sides[p_side - 1].m_peer;
                 return v_peer === null ? null : Object.assign({}, v_peer);

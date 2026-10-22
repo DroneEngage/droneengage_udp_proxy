@@ -21,7 +21,8 @@ function fn_log(p_text) {
 
 
 async function fn_main() {
-    const v_config = c_config.fn_loadConfig();
+    const v_configFile = c_config.fn_configArg(process.argv.slice(2));
+    const v_config = (v_configFile !== null) ? c_config.fn_loadConfigFile(v_configFile) : c_config.fn_loadConfig();
 
     fn_log('DroneEngage UDP relay ' + v_config.server_id + ' starting');
     c_kernelBuffers.checkAndFixKernelBuffers(v_config.udp_buffer_bytes, { log: fn_log });
@@ -41,6 +42,12 @@ async function fn_main() {
 
     if (v_config.allow_fake_SSL === true) {
         fn_log('ATTENTION: allow_fake_SSL is true — use self-signed certificates only on trusted networks');
+    }
+
+    if (typeof v_config.state_file === 'string' && v_config.state_file.length > 0) {
+        const v_res = await v_pairs.restore();
+        fn_log('state_file ' + v_config.state_file + ': restored ' + v_res.restored + ' lease(s), '
+            + v_res.moved + ' moved to new ports, ' + v_res.dropped + ' dropped');
     }
 
     const v_control = new ControlServer(v_config, v_pairs, { log: fn_log });

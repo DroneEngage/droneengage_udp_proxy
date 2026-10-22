@@ -4,6 +4,8 @@
  * Loads server.config (JSON with // and block comments), deep-merges
  * server.config.local on top if present, and exposes the result as
  * global.m_serverconfig.m_configuration like the other DroneEngage servers.
+ * `--config=<file>` on the command line loads that file instead (and
+ * `<file>.local` on top if present), e.g. for the simulator or tests.
  */
 
 const fs = require('fs');
@@ -107,8 +109,35 @@ function fn_loadConfig(p_dir) {
 }
 
 
+/**
+ * Loads an explicit config file (and `<file>.local` if present).
+ */
+function fn_loadConfigFile(p_file) {
+    const v_file = path.resolve(p_file);
+    let v_config = fn_parseFile(v_file);
+    if (fs.existsSync(v_file + '.local')) {
+        v_config = fn_deepMerge(v_config, fn_parseFile(v_file + '.local'));
+    }
+    global.m_serverconfig = { m_configuration: v_config };
+    return v_config;
+}
+
+
+/**
+ * `--config=<file>` from p_argv, or null.
+ */
+function fn_configArg(p_argv) {
+    for (const v_arg of (p_argv || [])) {
+        if (v_arg.startsWith('--config=')) return v_arg.slice('--config='.length);
+    }
+    return null;
+}
+
+
 module.exports = {
     fn_loadConfig: fn_loadConfig,
+    fn_loadConfigFile: fn_loadConfigFile,
+    fn_configArg: fn_configArg,
     fn_stripComments: fn_stripComments,
     fn_deepMerge: fn_deepMerge
 };

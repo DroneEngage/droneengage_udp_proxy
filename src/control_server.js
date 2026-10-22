@@ -222,9 +222,10 @@ class ControlServer extends EventEmitter {
         p_conn.m_authenticated = true;
         p_conn.m_server_id = String(p_env.id);
         this.m_owner_links.set(p_conn.m_server_id, (this.m_owner_links.get(p_conn.m_server_id) || 0) + 1);
-        this.m_pairs.ownerBack(p_conn.m_server_id);
         this.m_log('control connection ' + p_conn.m_id + ' authenticated as ' + p_conn.m_server_id);
         this.fn_send(p_conn, { type: 'auth_success', connectionId: p_conn.m_id, relay_id: this.m_relay_id, timestamp: Date.now() });
+        // after auth_success, so `changed` pushes for restored leases follow it
+        this.m_pairs.ownerBack(p_conn.m_server_id);
         this.emit('authenticated', p_conn.m_server_id);
     }
 
