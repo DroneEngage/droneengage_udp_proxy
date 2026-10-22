@@ -1,0 +1,26 @@
+# systemd unit for the DroneEngage UDP relay server (example).
+# Install:
+#   sudo cp scripts/de_udp_relay.service /etc/systemd/system/
+#   (edit User=, WorkingDirectory= and ExecStart= for your checkout)
+#   sudo systemctl daemon-reload && sudo systemctl enable --now de_udp_relay
+# Logs: journalctl -u de_udp_relay -f
+[Unit]
+Description=DroneEngage UDP relay server
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=droneengage
+WorkingDirectory=/opt/droneengage/droneengage_udp_relay_server
+ExecStart=/opt/droneengage/droneengage_udp_relay_server/scripts/run_relay.sh
+# Or keep the shared secret out of the file system:
+# Environment=de_s2s_shared_secret=<same secret as the comm servers>
+Restart=on-failure
+RestartSec=3
+# Relay sockets want 4 MB buffers; run once as root (see README) or set in /etc/sysctl.conf:
+#   net.core.rmem_max=4194304  net.core.wmem_max=4194304
+LimitNOFILE=65536
+
+[Install]
+WantedBy=multi-user.target

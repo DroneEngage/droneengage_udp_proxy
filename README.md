@@ -237,6 +237,36 @@ At start-up on Linux the server reads `/proc/sys/net/core/rmem_max` and
 needs root. If that fails, it logs the exact `echo N > /proc/...` command and
 the `/etc/sysctl.conf` line to apply.
 
+## Deployment
+
+```bash
+git clone <this repo> droneengage_udp_relay_server && cd droneengage_udp_relay_server
+npm install --omit=dev
+mkdir -p ssl_local && cp -r ../droneengage_storage_server/ssl_local/ssl_airgap ssl_local/   # or your own certs
+cp server.config server.config.local   # then edit: public_host, udp_port_range, server_id, ...
+scripts/run_relay.sh
+```
+
+- On first start the relay writes `s2s_shared_secret.key` (mode 600). Give
+  the same secret to every comm server that uses this relay, either in its
+  `s2s_shared_secret_file` or as `de_s2s_shared_secret`. With
+  `s2s_cert_enabled: true`, list each comm server's public key in
+  `s2s_trusted_server_keys` instead.
+- Point the comm server at the relay:
+  `"udp_relay": [{ "host": "<relay host>", "port": 9100, "id": "DE_UdpRelay_1" }]`.
+  See droneengage_server's README section "UDP Relay Server".
+- `scripts/de_udp_relay.service` is an example systemd unit. Adjust its
+  paths and user.
+
+**Firewall:**
+
+- Open the **UDP** `udp_port_range` (default 40000-40999) to drones and GCSes.
+  These are the only ports QGroundControl or Mission Planner and de_mavlink
+  talk to.
+- Open the **control port** `server_port` (TCP, default 9100) **only to your
+  comm servers**, and the authenticator if it connects. Nothing else needs it.
+- Size the range at two ports per proxied unit.
+
 ## Run / test
 
 Requires Node.js ≥ 18. The only dependency is `ws`.
