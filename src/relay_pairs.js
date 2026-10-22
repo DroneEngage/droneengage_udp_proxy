@@ -11,7 +11,7 @@
  * Pairs are keyed by (account, unit).
  *
  * Events:
- *   'closed'    {account, unit, owner, reason}  reason: idle | recreate_failed | admin_close
+ *   'closed'    {account, unit, owner, reason}  reason: idle | recreate_failed | admin_close | owner_lost
  *   'recreated' {account, unit, owner, reason, ready}  reason: suspend | not_ready | manual
  */
 
@@ -27,6 +27,7 @@ const CONST_SUSPEND_FACTOR = 3;
 const CONST_CLOSE_IDLE = 'idle';
 const CONST_CLOSE_RECREATE_FAILED = 'recreate_failed';
 const CONST_CLOSE_ADMIN = 'admin_close';
+const CONST_CLOSE_OWNER_LOST = 'owner_lost';
 
 
 function fn_pairKey(p_account, p_unit) {
@@ -144,6 +145,7 @@ class RelayPairs extends EventEmitter {
         this.m_buffer_bytes = parseInt(v_cfg.udp_buffer_bytes, 10) || 0;
         this.m_idle_timeout_ms = (Number(v_cfg.idle_timeout_s) || 300) * 1000;
         this.m_reaper_interval_ms = (Number(v_cfg.reaper_interval_s) || 60) * 1000;
+        this.m_owner_grace_ms = (Number(v_cfg.owner_grace_s) || 120) * 1000;
         this.m_max_pps = Number(v_cfg.max_pps_per_socket) || 0;
         this.m_max_bps = Number(v_cfg.max_bps_per_socket) || 0;
 
@@ -151,6 +153,7 @@ class RelayPairs extends EventEmitter {
         this.m_used_ports = new Set();   // ports owned (bound or reserved) by this engine
         this.m_port_cursor = this.m_port_lo;
         this.m_locks = new Map();        // key -> promise tail, serialises open/recreate per key
+        this.m_lost_owners = new Map();  // owner -> time its control link was lost
         this.m_rejected = { rate_limit: 0, policy: 0, blocked: 0, no_peer: 0, no_ports: 0 };
         this.m_reaper_timer = null;
         this.m_last_tick = 0;
@@ -180,9 +183,9 @@ class RelayPairs extends EventEmitter {
     }
 
 
-    close(p_account, p_unit) {
+    close(p_account, p_unit, p_reason) {
         const v_pair = this.m_pairs.get(fn_pairKey(p_account, p_unit));
-        if (v_pair !== undefined) this.fn_closePair(v_pair, CONST_CLOSE_ADMIN);
+        if (v_pair !== undefined) this.fn_closePair(v_pair, p_reason || CONST_CLOSE_ADMIN);
         return { en: false };
     }
 
@@ -207,6 +210,35 @@ class RelayPairs extends EventEmitter {
             v_pair.m_online = true;
             v_pair.m_last_access = this.m_now();
         }
+    }
+
+
+    /**
+     * The owner's control link is gone: its pairs keep forwarding for
+     * owner_grace_s, then close with reason owner_lost unless ownerBack().
+     */
+    ownerLost(p_owner) {
+        if (!this.m_lost_owners.has(p_owner)) this.m_lost_owners.set(p_owner, this.m_now());
+    }
+
+
+    ownerBack(p_owner) {
+        this.m_lost_owners.delete(p_owner);
+    }
+
+
+    isOwnerLost(p_owner) {
+        return this.m_lost_owners.has(p_owner);
+    }
+
+
+    /**
+     * @returns {owner, online} of the pair, or null.
+     */
+    getPairInfo(p_account, p_unit) {
+        const v_pair = this.m_pairs.get(fn_pairKey(p_account, p_unit));
+        if (v_pair === undefined) return null;
+        return { owner: v_pair.m_owner, online: v_pair.m_online };
     }
 
 
@@ -632,10 +664,24 @@ class RelayPairs extends EventEmitter {
                     continue;
                 }
             }
+            const v_lostAt = this.m_lost_owners.get(v_pair.m_owner);
+            if (v_lostAt !== undefined && (v_now - v_lostAt) > this.m_owner_grace_ms) {
+                this.fn_closePair(v_pair, CONST_CLOSE_OWNER_LOST);
+                continue;
+            }
             if (!v_pair.m_online && (v_now - this.fn_lastAccess(v_pair)) > this.m_idle_timeout_ms) {
                 this.fn_closePair(v_pair, CONST_CLOSE_IDLE);
             }
         }
+
+        // forget lost owners whose grace ran out and who have no pairs left
+        this.m_lost_owners.forEach((p_lostAt, p_owner) => {
+            if ((v_now - p_lostAt) <= this.m_owner_grace_ms) return;
+            for (const v_pair of this.m_pairs.values()) {
+                if (v_pair.m_owner === p_owner) return;
+            }
+            this.m_lost_owners.delete(p_owner);
+        });
     }
 
 
