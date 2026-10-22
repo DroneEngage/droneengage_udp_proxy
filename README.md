@@ -10,15 +10,15 @@ and drives this server over an S2S-authenticated wss link.
 Design: `droneengage_server/wiki/UdpRelayServer.md` (epic GL-0059).
 
 **Status:** the data plane (pair engine, TASK-50), the S2S-authenticated wss
-control API with owner lifecycle (TASK-51) and GCS-side peer pinning (TASK-53)
-are in. The unit token and lease persistence come in later tasks.
+control API with owner lifecycle (TASK-51), GCS-side peer pinning (TASK-53)
+and the unit-side token (TASK-55) are in. Lease persistence comes later.
 
 | File | Role |
 |---|---|
 | `src/server.js` | entry point: config, kernel buffer check, engine, control server |
 | `src/relay_pairs.js` | pair engine (`RelayPairs`) |
 | `src/control_server.js` | wss control API (`ControlServer`) |
-| `src/gcs_policy.js` | default per-pair policy: GCS-side pinning (`gcs_peer_policy`) |
+| `src/gcs_policy.js` | default per-pair policy: GCS-side pinning (`gcs_peer_policy`) and the unit token |
 | `src/js_s2s_auth.js` | S2S handshake, ported from droneengage_storage_server |
 | `src/js_config.js` | `server.config` + `server.config.local` loader |
 | `src/js_kernel_buffers.js` | `checkAndFixKernelBuffers` |
@@ -31,8 +31,9 @@ socket2's peer, and the other way round. A socket's peer is the last sender
 it heard from. Until a peer is known, datagrams to it are dropped.
 
 - **Policy hook:** each pair has a hook, `hook(side, rinfo, buf)`, called on
-  every inbound datagram. It returns `'forward'`, or a drop reason that is
-  counted in `rejected.<reason>` (plain `'drop'` counts as `policy`). A custom
+  every inbound datagram. It returns `'forward'`, `'consume'` (handled, not
+  forwarded and not counted, e.g. a hello), or a drop reason that is counted
+  in `rejected.<reason>` (plain `'drop'` counts as `policy`). A custom
   `hookFactory(ctx, opts)` can also add fields to the `open` reply. The default
   is the GCS pinning policy (next section); the unit token plugs in here later.
 - **Rate limits:** inbound traffic above `max_pps_per_socket` or
@@ -65,8 +66,7 @@ pairs.on('recreated', ({ account, unit, owner, reason, ready }) => {});
 ### GCS-side pinning (socket2)
 
 Anyone who can reach socket2 can send MAVLink to the flight controller, so
-socket2 only accepts the GCS that `gcs_peer_policy` allows. socket1 (the
-drone side) keeps the last-sender behaviour until the unit token (TASK-55).
+socket2 only accepts the GCS that `gcs_peer_policy` allows.
 
 | `gcs_peer_policy` | socket2 accepts | Others are counted as |
 |---|---|---|
@@ -78,6 +78,29 @@ drone side) keeps the last-sender behaviour until the unit token (TASK-55).
 Dropped datagrams don't change socket2's peer, so an attacker can't redirect
 the telemetry either. `list` rows show the state in
 `pinned.gcs = {policy, mode, ip?, port?, allowlist?}`.
+
+### Unit token (socket1)
+
+socket1 is our own code (de_mavlink), so it can carry a secret:
+
+- An `open` whose `cap` contains `"tk"` gets `tk` in the reply: 16 random
+  bytes, base64url (22 characters). The token stays for the pair's life. A
+  later open with `cap: ["tk"]` returns it again, or issues one for a pair
+  opened without it.
+- The unit sends a **hello** datagram, `"DEU1"` followed by the 16 raw token
+  bytes, when it opens the socket and every 5 s. Hellos are never forwarded.
+  A valid hello pins socket1's peer to its source. A hello from a new source
+  re-pins, which handles NAT rebinding.
+- With a token, other socket1 datagrams are forwarded only from the pinned
+  source. Others count as `unit_unpinned`, including everything before the
+  first hello. A `DEU1` datagram with a wrong token or length counts as
+  `unit_bad_hello` and never re-pins. MAVLink frames start with `0xFD`/`0xFE`,
+  so `DEU1` can't collide with them.
+- Without `cap: ["tk"]` (today's de_mavlink), socket1 keeps the last-sender
+  behaviour. With `require_unit_token: true`, such requests are refused with
+  `en:false` and error `token_required`.
+- `peer_reset {side: 'unit'}` clears the pin until the next valid hello.
+- `list` rows show it in `pinned.unit = {mode: 'token'|'open', ip?, port?}`.
 
 ### Open semantics
 
@@ -111,12 +134,12 @@ closes the connection with code 1008.
 
 | `mt` | `ms` | Reply `ms` | Who |
 |---|---|---|---|
-| `open` | `account, group, unit, req{p1,p2}`, plus any extra fields (`cap`, `gcs_ips`, …), which are passed to the pair policy hook; `gcs_ips` seeds (or, on reuse, extends) the allowlist | `{en, socket1, socket2, pair_id, relay_id, ...hook fields (e.g. tk)}`; errors `no_ports`, `not_owner`, `bad_request` | any peer; the opener becomes the owner |
+| `open` | `account, group, unit, req{p1,p2}`, plus any extra fields (`cap`, `gcs_ips`, …), which are passed to the pair policy hook; `gcs_ips` seeds (or, on reuse, extends) the allowlist; `cap: ["tk"]` asks for a unit token | `{en, socket1, socket2, pair_id, relay_id, ...hook fields (e.g. tk)}`; errors `no_ports`, `not_owner`, `token_required`, `bad_request` | any peer; the opener becomes the owner |
 | `close` | `account, unit` | `{en:false}` (idempotent) | owner only |
 | `unit_offline` / `unit_online` | `account, unit` | `{applied}` | owner only |
 | `sync` | `units: [{account, unit}]` or bare unit names | `{kept[], dropped[]}` | the owner's own pairs |
 | `peer_allow` | `account, unit, ips[]` | `{applied}`; adds IPs to the GCS allowlist | owner only |
-| `peer_reset` | `account, unit, side: 'gcs'` | `{applied}`; clears the TOFU pin so the next source pins (`side: 'unit'` arrives with TASK-55) | owner only |
+| `peer_reset` | `account, unit, side: 'gcs'\|'unit'` | `{applied}`; `gcs` clears the TOFU pin so the next source pins, `unit` clears the hello pin | owner only |
 | `block` | `account, unit, blocked` | `{applied}` | any peer |
 | `list` | `account?` | `{relay_id, pairs[]}` | any peer |
 | `stats` | — | `{relay_id, pairs, ports_free, rejected{...}}` | any peer |
@@ -179,7 +202,7 @@ exposed as `global.m_serverconfig.m_configuration`.
 | `owner_grace_s` | `120` | how long an owner's pairs keep forwarding after its control link drops |
 | `state_file` | `""` | reserved |
 | `gcs_peer_policy` | `"open"` in the shipped file; `allowlist_then_tofu` when unset | GCS-side pinning, see above |
-| `require_unit_token` | `false` | reserved (unit token, TASK-55) |
+| `require_unit_token` | `false` | `true`: refuse units that don't advertise `cap: ["tk"]` (`token_required`) |
 | `max_pps_per_socket`, `max_bps_per_socket` | `2000`, `4000000` | inbound rate limits per socket, 0 = off |
 | `ignoreLog`, `log_directory`, `debug_logging`, `dashboard_enable` | `false`, `"./logs/"`, `false`, `false` | logging / dashboard |
 
