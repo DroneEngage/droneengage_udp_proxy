@@ -6,7 +6,11 @@
  * A pair is two UDP sockets bound inside udp_port_range. A datagram that
  * arrives on socket1 is sent out of socket2 to socket2's peer and the other
  * way round. Peers are learned from inbound traffic by the per-pair policy
- * hook (default: last sender wins, as in the comm server's js_udp_proxy.js).
+ * hook. The default policy (gcs_policy.js) keeps js_udp_proxy.js's
+ * last-sender behaviour on socket1 and pins socket2 per gcs_peer_policy.
+ *
+ * A hook returns 'forward', or anything else to drop; a string other than
+ * 'drop' names the rejected.<reason> counter (e.g. gcs_not_allowed).
  *
  * Pairs are keyed by (account, unit).
  *
@@ -18,6 +22,7 @@
 const dgram = require('dgram');
 const crypto = require('crypto');
 const EventEmitter = require('events');
+const { fn_createGcsPolicy } = require('./gcs_policy.js');
 
 const CONST_HOOK_FORWARD = 'forward';
 const CONST_HOOK_DROP = 'drop';
@@ -77,7 +82,7 @@ function fn_bindSocket(p_ip, p_port, p_bufferBytes) {
 
 
 /**
- * Default policy hook: the last sender becomes the socket's peer.
+ * Plain last-sender hook, used when a custom hookFactory returns no hook.
  */
 function fn_defaultHookFactory(p_ctx) {
     return {
@@ -130,7 +135,8 @@ class RelayPairs extends EventEmitter {
         const v_cfg = p_config || {};
         this.m_config = v_cfg;
         this.m_now = v_deps.now || Date.now;
-        this.m_hookFactory = v_deps.hookFactory || fn_defaultHookFactory;
+        this.m_hookFactory = v_deps.hookFactory
+            || ((p_ctx, p_opts) => fn_createGcsPolicy(p_ctx, p_opts, this.m_config));
         this.m_log = v_deps.log || function () {};
 
         const v_range = Array.isArray(v_cfg.udp_port_range) ? v_cfg.udp_port_range : [40000, 40999];
@@ -154,7 +160,10 @@ class RelayPairs extends EventEmitter {
         this.m_port_cursor = this.m_port_lo;
         this.m_locks = new Map();        // key -> promise tail, serialises open/recreate per key
         this.m_lost_owners = new Map();  // owner -> time its control link was lost
-        this.m_rejected = { rate_limit: 0, policy: 0, blocked: 0, no_peer: 0, no_ports: 0 };
+        this.m_rejected = {
+            rate_limit: 0, policy: 0, blocked: 0, no_peer: 0, no_ports: 0,
+            gcs_not_allowed: 0, gcs_unpinned: 0
+        };
         this.m_reaper_timer = null;
         this.m_last_tick = 0;
         this.m_reaping = false;
@@ -229,6 +238,32 @@ class RelayPairs extends EventEmitter {
 
     isOwnerLost(p_owner) {
         return this.m_lost_owners.has(p_owner);
+    }
+
+
+    /**
+     * peer_allow: adds GCS IPs to the pair's allowlist.
+     * @returns {applied}
+     */
+    peerAllow(p_account, p_unit, p_ips) {
+        const v_pair = this.m_pairs.get(fn_pairKey(p_account, p_unit));
+        if (v_pair === undefined || v_pair.m_policy === null || typeof v_pair.m_policy.allow !== 'function') {
+            return { applied: false };
+        }
+        return { applied: v_pair.m_policy.allow(p_ips) === true };
+    }
+
+
+    /**
+     * peer_reset: unpins one side ('gcs'; 'unit' from TASK-55).
+     * @returns {applied}
+     */
+    peerReset(p_account, p_unit, p_side) {
+        const v_pair = this.m_pairs.get(fn_pairKey(p_account, p_unit));
+        if (v_pair === undefined || v_pair.m_policy === null || typeof v_pair.m_policy.reset !== 'function') {
+            return { applied: false };
+        }
+        return { applied: v_pair.m_policy.reset(p_side) === true };
     }
 
 
@@ -321,6 +356,9 @@ class RelayPairs extends EventEmitter {
                     this.fn_closePair(v_pair, CONST_CLOSE_RECREATE_FAILED);
                     return { en: false, error: 'recreate_failed' };
                 }
+                if (v_pair.m_policy !== null && typeof v_pair.m_policy.reopen === 'function') {
+                    v_pair.m_policy.reopen(v_opts);
+                }
                 if (p_params.owner !== undefined) v_pair.m_owner = p_params.owner;
                 if (p_params.group !== undefined) v_pair.m_group = p_params.group;
                 v_pair.m_online = true;
@@ -364,11 +402,13 @@ class RelayPairs extends EventEmitter {
             m_ready: true,
             m_sides: [new CRelaySide(1, v_port1.m_port), new CRelaySide(2, v_port2.m_port)],
             m_hook: null,
+            m_policy: null,
             m_reply: {}
         };
         const v_policy = this.m_hookFactory(this.fn_hookContext(v_pair), v_opts) || {};
         v_pair.m_hook = typeof v_policy.hook === 'function' ? v_policy.hook : fn_defaultHookFactory(this.fn_hookContext(v_pair)).hook;
         v_pair.m_reply = v_policy.reply || {};
+        v_pair.m_policy = v_policy;
 
         this.fn_attachSocket(v_pair, v_pair.m_sides[0], v_port1.m_sock);
         this.fn_attachSocket(v_pair, v_pair.m_sides[1], v_port2.m_sock);
@@ -510,7 +550,9 @@ class RelayPairs extends EventEmitter {
             v_verdict = CONST_HOOK_DROP;
         }
         if (v_verdict !== CONST_HOOK_FORWARD) {
-            this.m_rejected.policy += 1;
+            const v_reason = (typeof v_verdict === 'string' && v_verdict !== CONST_HOOK_DROP && v_verdict.length > 0)
+                ? v_verdict : 'policy';
+            this.m_rejected[v_reason] = (this.m_rejected[v_reason] || 0) + 1;
             return;
         }
         if (p_pair.m_blocked) {
@@ -598,6 +640,8 @@ class RelayPairs extends EventEmitter {
             created: p_pair.m_created,
             last_access: this.fn_lastAccess(p_pair),
             online: p_pair.m_online,
+            pinned: (p_pair.m_policy !== null && typeof p_pair.m_policy.describe === 'function')
+                ? p_pair.m_policy.describe() : null,
             rx: fn_sum('m_rx'),
             tx: fn_sum('m_tx')
         };

@@ -11,11 +11,13 @@
  * Envelope (storage server's): request {mt, ms, rid}; reply
  * {mt, ms, success, rid, error?, timestamp}; pushes have no rid.
  *
- * Requests: open, close, unit_offline, unit_online, sync, block, list, stats.
+ * Requests: open, close, unit_offline, unit_online, sync, block, list, stats,
+ *           peer_allow, peer_reset.
  * Pushes:   closed {account, unit, owner, reason}, changed {account, unit, owner, socket1, socket2}.
  *
  * Ownership (§2.4): the authenticated peer's server_id owns the pairs it
- * opens. Only the owner may close / unit_offline / unit_online / sync them;
+ * opens. Only the owner may close / unit_offline / unit_online / sync /
+ * peer_allow / peer_reset them;
  * list and block are allowed for any trusted peer. When the owner's last
  * link drops, its pairs keep forwarding for owner_grace_s (RelayPairs).
  * Pushes go to every authenticated peer and carry `owner`, so each comm
@@ -42,6 +44,8 @@ const CONST_MT_SYNC = 'sync';
 const CONST_MT_BLOCK = 'block';
 const CONST_MT_LIST = 'list';
 const CONST_MT_STATS = 'stats';
+const CONST_MT_PEER_ALLOW = 'peer_allow';
+const CONST_MT_PEER_RESET = 'peer_reset';
 const CONST_MT_PUSH_CLOSED = 'closed';
 const CONST_MT_PUSH_CHANGED = 'changed';
 
@@ -269,6 +273,10 @@ class ControlServer extends EventEmitter {
                 return this.fn_reply(p_conn, p_msg, ...this.fn_ownerOp(p_conn, v_ms, CONST_MT_UNIT_OFFLINE));
             case CONST_MT_UNIT_ONLINE:
                 return this.fn_reply(p_conn, p_msg, ...this.fn_ownerOp(p_conn, v_ms, CONST_MT_UNIT_ONLINE));
+            case CONST_MT_PEER_ALLOW:
+                return this.fn_reply(p_conn, p_msg, ...this.fn_ownerOp(p_conn, v_ms, CONST_MT_PEER_ALLOW));
+            case CONST_MT_PEER_RESET:
+                return this.fn_reply(p_conn, p_msg, ...this.fn_ownerOp(p_conn, v_ms, CONST_MT_PEER_RESET));
             case CONST_MT_SYNC:
                 return this.fn_reply(p_conn, p_msg, ...this.fn_sync(p_conn, v_ms));
             case CONST_MT_BLOCK:
@@ -318,13 +326,19 @@ class ControlServer extends EventEmitter {
         if (!fn_isName(p_ms.account) || !fn_isName(p_ms.unit)) return [{}, CONST_ERR_BAD_REQUEST];
         const v_info = this.m_pairs.getPairInfo(p_ms.account, p_ms.unit);
         if (v_info === null) {
-            // close is idempotent; offline/online of an unknown pair is an error
+            // close is idempotent; anything else on an unknown pair is an error
             return (p_mt === CONST_MT_CLOSE) ? [{ en: false }] : [{}, CONST_ERR_NOT_FOUND];
         }
         if (v_info.owner !== p_conn.m_server_id) return [{}, CONST_ERR_NOT_OWNER];
         switch (p_mt) {
             case CONST_MT_CLOSE:
                 return [this.m_pairs.close(p_ms.account, p_ms.unit)];
+            case CONST_MT_PEER_ALLOW:
+                if (!Array.isArray(p_ms.ips)) return [{}, CONST_ERR_BAD_REQUEST];
+                return [this.m_pairs.peerAllow(p_ms.account, p_ms.unit, p_ms.ips)];
+            case CONST_MT_PEER_RESET:
+                if (p_ms.side !== 'gcs' && p_ms.side !== 'unit') return [{}, CONST_ERR_BAD_REQUEST];
+                return [this.m_pairs.peerReset(p_ms.account, p_ms.unit, p_ms.side)];
             case CONST_MT_UNIT_OFFLINE:
                 this.m_pairs.markOffline(p_ms.account, p_ms.unit);
                 return [{ applied: true }];
