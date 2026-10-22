@@ -5,7 +5,7 @@
     "main": "src/server.js",
     "scripts": {
         "start": "node src/server.js",
-        "test": "node --test tests/test_pairs.js tests/test_control.js tests/test_s2s_auth.js"
+        "test": "node --test tests/test_pairs.js tests/test_control.js tests/test_s2s_auth.js tests/test_gcs_pinning.js"
     },
     "engines": {
         "node": ">=18"
