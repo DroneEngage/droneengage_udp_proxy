@@ -9,15 +9,16 @@ and drives this server over an S2S-authenticated wss link.
 
 Design: `droneengage_server/wiki/UdpRelayServer.md` (epic GL-0059).
 
-**Status:** the data plane (pair engine, TASK-50) and the S2S-authenticated
-wss control API with owner lifecycle (TASK-51) are in. GCS pinning, the unit
-token and lease persistence come in later tasks.
+**Status:** the data plane (pair engine, TASK-50), the S2S-authenticated wss
+control API with owner lifecycle (TASK-51) and GCS-side peer pinning (TASK-53)
+are in. The unit token and lease persistence come in later tasks.
 
 | File | Role |
 |---|---|
 | `src/server.js` | entry point: config, kernel buffer check, engine, control server |
 | `src/relay_pairs.js` | pair engine (`RelayPairs`) |
 | `src/control_server.js` | wss control API (`ControlServer`) |
+| `src/gcs_policy.js` | default per-pair policy: GCS-side pinning (`gcs_peer_policy`) |
 | `src/js_s2s_auth.js` | S2S handshake, ported from droneengage_storage_server |
 | `src/js_config.js` | `server.config` + `server.config.local` loader |
 | `src/js_kernel_buffers.js` | `checkAndFixKernelBuffers` |
@@ -29,10 +30,11 @@ A **pair** is two UDP sockets bound inside `udp_port_range`, keyed by
 socket2's peer, and the other way round. A socket's peer is the last sender
 it heard from. Until a peer is known, datagrams to it are dropped.
 
-- **Policy hook:** each pair has a hook, `hook(side, rinfo, buf) → 'forward' | 'drop'`,
-  called on every inbound datagram. The default learns the sender as the peer.
-  A custom `hookFactory(ctx, opts)` can also add fields to the `open` reply.
-  GCS pinning and the unit token will plug in here later.
+- **Policy hook:** each pair has a hook, `hook(side, rinfo, buf)`, called on
+  every inbound datagram. It returns `'forward'`, or a drop reason that is
+  counted in `rejected.<reason>` (plain `'drop'` counts as `policy`). A custom
+  `hookFactory(ctx, opts)` can also add fields to the `open` reply. The default
+  is the GCS pinning policy (next section); the unit token plugs in here later.
 - **Rate limits:** inbound traffic above `max_pps_per_socket` or
   `max_bps_per_socket`, counted in 1 s windows, is dropped and counted as
   `rejected.rate_limit`.
@@ -59,6 +61,23 @@ pairs.list(account?);  pairs.stats();  pairs.shutdown();
 pairs.on('closed', ({ account, unit, owner, reason }) => {});  // idle | recreate_failed | admin_close
 pairs.on('recreated', ({ account, unit, owner, reason, ready }) => {});
 ```
+
+### GCS-side pinning (socket2)
+
+Anyone who can reach socket2 can send MAVLink to the flight controller, so
+socket2 only accepts the GCS that `gcs_peer_policy` allows. socket1 (the
+drone side) keeps the last-sender behaviour until the unit token (TASK-55).
+
+| `gcs_peer_policy` | socket2 accepts | Others are counted as |
+|---|---|---|
+| `open` | every source; the last sender gets the telemetry (today's built-in proxy) | — |
+| `allowlist` | sources whose IP is in the pair's allowlist (`open.gcs_ips`, `peer_allow`) | `gcs_not_allowed` |
+| `tofu` | the first source (ip:port) only, until `peer_reset {side:'gcs'}` | `gcs_unpinned` |
+| `allowlist_then_tofu` (default when unset) | `allowlist` once the allowlist has entries, `tofu` before that | either |
+
+Dropped datagrams don't change socket2's peer, so an attacker can't redirect
+the telemetry either. `list` rows show the state in
+`pinned.gcs = {policy, mode, ip?, port?, allowlist?}`.
 
 ### Open semantics
 
@@ -92,10 +111,12 @@ closes the connection with code 1008.
 
 | `mt` | `ms` | Reply `ms` | Who |
 |---|---|---|---|
-| `open` | `account, group, unit, req{p1,p2}`, plus any extra fields (`cap`, `gcs_ips`, …), which are passed to the pair policy hook | `{en, socket1, socket2, pair_id, relay_id, ...hook fields (e.g. tk)}`; errors `no_ports`, `not_owner`, `bad_request` | any peer; the opener becomes the owner |
+| `open` | `account, group, unit, req{p1,p2}`, plus any extra fields (`cap`, `gcs_ips`, …), which are passed to the pair policy hook; `gcs_ips` seeds (or, on reuse, extends) the allowlist | `{en, socket1, socket2, pair_id, relay_id, ...hook fields (e.g. tk)}`; errors `no_ports`, `not_owner`, `bad_request` | any peer; the opener becomes the owner |
 | `close` | `account, unit` | `{en:false}` (idempotent) | owner only |
 | `unit_offline` / `unit_online` | `account, unit` | `{applied}` | owner only |
 | `sync` | `units: [{account, unit}]` or bare unit names | `{kept[], dropped[]}` | the owner's own pairs |
+| `peer_allow` | `account, unit, ips[]` | `{applied}`; adds IPs to the GCS allowlist | owner only |
+| `peer_reset` | `account, unit, side: 'gcs'` | `{applied}`; clears the TOFU pin so the next source pins (`side: 'unit'` arrives with TASK-55) | owner only |
 | `block` | `account, unit, blocked` | `{applied}` | any peer |
 | `list` | `account?` | `{relay_id, pairs[]}` | any peer |
 | `stats` | — | `{relay_id, pairs, ports_free, rejected{...}}` | any peer |
@@ -157,7 +178,8 @@ exposed as `global.m_serverconfig.m_configuration`.
 | `reaper_interval_s` | `60` | reaper period |
 | `owner_grace_s` | `120` | how long an owner's pairs keep forwarding after its control link drops |
 | `state_file` | `""` | reserved |
-| `require_unit_token`, `gcs_peer_policy` | `false`, `"open"` | reserved (policy hook, later tasks) |
+| `gcs_peer_policy` | `"open"` in the shipped file; `allowlist_then_tofu` when unset | GCS-side pinning, see above |
+| `require_unit_token` | `false` | reserved (unit token, TASK-55) |
 | `max_pps_per_socket`, `max_bps_per_socket` | `2000`, `4000000` | inbound rate limits per socket, 0 = off |
 | `ignoreLog`, `log_directory`, `debug_logging`, `dashboard_enable` | `false`, `"./logs/"`, `false`, `false` | logging / dashboard |
 
