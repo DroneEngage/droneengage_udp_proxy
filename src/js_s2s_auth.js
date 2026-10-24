@@ -27,6 +27,7 @@
 const c_crypto = require('crypto');
 const c_path = require('path');
 const c_fs = require('fs');
+const { Colors } = require('./js_colors.js');
 
 const CONST_S2S_AUTH_CHALLENGE = 'challenge';
 const CONST_S2S_AUTH_RESPONSE = 'response';
@@ -166,7 +167,7 @@ function fn_getSharedSecret(p_autoGenerate) {
         else if (p_autoGenerate === true) {
             c_secret = c_crypto.randomBytes(32).toString('hex');
             c_fs.writeFileSync(c_path, c_secret + '\n', { mode: 0o600 });
-            console.log("S2S shared secret auto-generated at " + c_path);
+            console.log(Colors.FgYellow + "S2S shared secret auto-generated at " + c_path + Colors.Reset);
         }
         else {
             throw new Error("S2S shared secret file not found: " + c_path);
@@ -211,7 +212,7 @@ function fn_verifyHmac(p_nonce, p_hmac) {
         return c_crypto.timingSafeEqual(c_expected, c_actual);
     }
     catch (ex) {
-        console.log("S2S HMAC verify error: " + ex);
+        console.log(Colors.Error + "S2S HMAC verify error: " + ex + Colors.Reset);
         return false;
     }
 }
@@ -248,13 +249,13 @@ function fn_verify(p_nonce, p_signature, p_serverId) {
         const c_keys = fn_getPublicKeys();
         const c_publicKey = c_keys[p_serverId];
         if (c_publicKey == null) {
-            console.log("S2S verify error: unknown server_id " + p_serverId);
+            console.log(Colors.Error + "S2S verify error: unknown server_id " + p_serverId + Colors.Reset);
             return false;
         }
         return c_crypto.verify(null, Buffer.from(p_nonce), c_publicKey, Buffer.from(p_signature, 'base64'));
     }
     catch (ex) {
-        console.log("S2S verify error: " + ex);
+        console.log(Colors.Error + "S2S verify error: " + ex + Colors.Reset);
         return false;
     }
 }
