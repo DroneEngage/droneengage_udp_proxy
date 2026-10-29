@@ -1,0 +1,416 @@
+//! Pair engine: allocation, forwarding, block/recreate, reaper, rate limits,
+//! policy hooks, close/shutdown.
+
+mod common;
+
+use common::*;
+use droneengage_udp_proxy::relay_pairs::{
+    EngineDeps, HookFactory, HookInfo, OpenParams, PairEvent, PairPolicy, PolicyCtx, RelayPairs, Verdict,
+};
+use serde_json::{json, Value};
+use std::collections::HashSet;
+use std::net::SocketAddr;
+use std::sync::{Arc, Mutex};
+
+fn a(p: &str) -> Value {
+    json!(p)
+}
+
+/// Collects engine events.
+fn record(p_pairs: &RelayPairs) -> Arc<Mutex<Vec<PairEvent>>> {
+    let v_events = Arc::new(Mutex::new(Vec::new()));
+    let v = v_events.clone();
+    p_pairs.on(move |e| v.lock().unwrap().push(e.clone()));
+    v_events
+}
+
+fn closed_json(p_events: &Arc<Mutex<Vec<PairEvent>>>) -> Vec<Value> {
+    p_events.lock().unwrap().iter().filter(|e| matches!(e, PairEvent::Closed { .. })).map(|e| e.to_json()).collect()
+}
+
+/// Wires drone <-> socket1 and gcs <-> socket2 so both peers are learned.
+async fn learn_peers(p_pairs: &RelayPairs, p_reply: &Value, p_drone: &Udp, p_gcs: &Udp) {
+    p_gcs.send(port_of(p_reply, "socket2"), "hello-from-gcs").await;
+    let v_pair_id = p_reply["pair_id"].clone();
+    wait_for(
+        || async {
+            p_pairs.list(None).await.iter().any(|r| r["pair_id"] == v_pair_id && !r["socket2"]["peer"].is_null())
+        },
+        2000,
+    )
+    .await;
+    p_drone.send(port_of(p_reply, "socket1"), "hello-from-drone").await;
+    assert!(p_gcs.got("hello-from-drone", 2000).await);
+}
+
+#[tokio::test]
+async fn same_unit_name_under_two_accounts_gets_two_different_in_range_pairs() {
+    let (v_engine, v_cfg) = make_engine(json!({}), EngineDeps::default());
+    let (v_lo, v_hi) = range(&v_cfg);
+    let v_a = v_engine.open(OpenParams::new("A", "u1").owner("S1")).await;
+    let v_b = v_engine.open(OpenParams::new("B", "u1").owner("S1")).await;
+    assert_eq!(v_a["en"], true);
+    assert_eq!(v_b["en"], true);
+    assert_ne!(v_a["pair_id"], v_b["pair_id"]);
+    let v_ports =
+        [port_of(&v_a, "socket1"), port_of(&v_a, "socket2"), port_of(&v_b, "socket1"), port_of(&v_b, "socket2")];
+    assert_eq!(v_ports.iter().collect::<HashSet<_>>().len(), 4);
+    for p in v_ports {
+        assert!(p >= v_lo && p <= v_hi, "port {} in range", p);
+    }
+    assert_eq!(v_a["socket1"]["address"], HOST);
+    assert_eq!(v_engine.list(None).await.len(), 2);
+    assert_eq!(v_engine.list(Some(&a("A"))).await.len(), 1);
+    assert_eq!(v_engine.list(Some(&a("A"))).await[0]["owner"], "S1");
+    v_engine.shutdown().await;
+}
+
+#[tokio::test]
+async fn requested_ports_out_of_range_replaced_in_range_honoured_reuse_and_re_port() {
+    let (v_engine, v_cfg) = make_engine(json!({}), EngineDeps::default());
+    let (v_lo, v_hi) = range(&v_cfg);
+    let v_r = v_engine.open(OpenParams::new("A", "u1").owner("S1").ports(v_lo + 5, 14550)).await;
+    assert_eq!(v_r["en"], true);
+    assert_eq!(port_of(&v_r, "socket1"), v_lo + 5);
+    let v_p2 = port_of(&v_r, "socket2");
+    assert!(v_p2 >= v_lo && v_p2 <= v_hi);
+
+    // same request again (out-of-range p2 counts as "any"): same pair
+    let v_again = v_engine.open(OpenParams::new("A", "u1").owner("S2").ports(v_lo + 5, 14550)).await;
+    assert_eq!(v_again["pair_id"], v_r["pair_id"]);
+    assert_eq!(port_of(&v_again, "socket2"), v_p2);
+    assert_eq!(v_engine.list(None).await[0]["owner"], "S2");
+
+    // different in-range port: pair replaced
+    let v_moved = v_engine.open(OpenParams::new("A", "u1").owner("S2").ports(v_lo + 7, 0)).await;
+    assert_eq!(v_moved["en"], true);
+    assert_eq!(port_of(&v_moved, "socket1"), v_lo + 7);
+    assert_ne!(v_moved["pair_id"], v_r["pair_id"]);
+    assert_eq!(v_engine.stats().await["pairs"], 1);
+    assert!(can_bind(v_lo + 5), "old port released");
+    v_engine.shutdown().await;
+}
+
+#[tokio::test]
+async fn fixed_ports_are_ignored_when_allow_fixed_port_is_off() {
+    let (v_engine, v_cfg) = make_engine(json!({ "allow_fixed_port": false }), EngineDeps::default());
+    let (v_lo, _) = range(&v_cfg);
+    let v_r = v_engine.open(OpenParams::new("A", "u1").ports(v_lo + 9, 0)).await;
+    assert_eq!(v_r["en"], true);
+    assert_ne!(port_of(&v_r, "socket1"), v_lo + 9);
+    v_engine.shutdown().await;
+}
+
+#[tokio::test]
+async fn a_port_held_by_another_process_is_skipped() {
+    let (v_engine, v_cfg) = make_engine(json!({ "udp_port_range": port_block(3) }), EngineDeps::default());
+    let (v_lo, _) = range(&v_cfg);
+    let _v_squatter = std::net::UdpSocket::bind((HOST, v_lo)).unwrap();
+    let v_r = v_engine.open(OpenParams::new("A", "u1").ports(v_lo, 0)).await;
+    assert_eq!(v_r["en"], true);
+    let mut v_ports = [port_of(&v_r, "socket1"), port_of(&v_r, "socket2")];
+    v_ports.sort();
+    assert_eq!(v_ports, [v_lo + 1, v_lo + 2]);
+    v_engine.shutdown().await;
+}
+
+#[tokio::test]
+async fn forwards_socket1_to_socket2_peer_and_back() {
+    let (v_engine, _) = make_engine(json!({}), EngineDeps::default());
+    let v_drone = Udp::local().await;
+    let v_gcs = Udp::local().await;
+    let v_r = v_engine.open(OpenParams::new("A", "u1")).await;
+    learn_peers(&v_engine, &v_r, &v_drone, &v_gcs).await;
+
+    v_gcs.send(port_of(&v_r, "socket2"), "cmd-from-gcs").await;
+    assert!(v_drone.got("cmd-from-gcs", 2000).await);
+
+    let v_row = &v_engine.list(None).await[0];
+    assert!(v_row["rx"]["pkts"].as_u64().unwrap() >= 3);
+    assert!(v_row["tx"]["pkts"].as_u64().unwrap() >= 2);
+    assert_eq!(v_row["socket1"]["peer"]["port"], v_drone.port());
+    assert_eq!(v_row["socket2"]["peer"]["port"], v_gcs.port());
+    // the first GCS datagram had no drone peer yet: dropped silently
+    assert_eq!(rejected(&v_engine, "no_peer").await, 1);
+    v_engine.shutdown().await;
+}
+
+#[tokio::test]
+async fn exhausted_range_returns_no_ports_and_leaks_no_socket() {
+    let (v_engine, v_cfg) = make_engine(json!({ "udp_port_range": port_block(3) }), EngineDeps::default());
+    let (v_lo, v_hi) = range(&v_cfg);
+    let v_a = v_engine.open(OpenParams::new("A", "u1")).await;
+    assert_eq!(v_a["en"], true);
+    let v_b = v_engine.open(OpenParams::new("B", "u1")).await;
+    assert_eq!(v_b, json!({ "en": false, "error": "no_ports" }));
+    assert_eq!(v_engine.stats().await["pairs"], 1);
+    assert_eq!(v_engine.stats().await["ports_free"], 1);
+    // the one port socket1 of B grabbed must have been released
+    let v_free = [v_lo, v_lo + 1, v_hi]
+        .into_iter()
+        .find(|p| *p != port_of(&v_a, "socket1") && *p != port_of(&v_a, "socket2"))
+        .unwrap();
+    assert!(can_bind(v_free), "port {} not leaked", v_free);
+    v_engine.shutdown().await;
+}
+
+#[tokio::test]
+async fn blocked_pair_drops_both_ways_recreate_keeps_ports_and_block() {
+    let (v_engine, _) = make_engine(json!({}), EngineDeps::default());
+    let v_drone = Udp::local().await;
+    let v_gcs = Udp::local().await;
+    let v_r = v_engine.open(OpenParams::new("A", "u1")).await;
+    let (v_s1, v_s2) = (port_of(&v_r, "socket1"), port_of(&v_r, "socket2"));
+    learn_peers(&v_engine, &v_r, &v_drone, &v_gcs).await;
+    assert_eq!(v_engine.block(&a("A"), &a("u1"), true).await, json!({ "applied": true }));
+    assert_eq!(v_engine.block(&a("A"), &a("nope"), true).await, json!({ "applied": false }));
+
+    v_drone.send(v_s1, "blocked-up").await;
+    v_gcs.send(v_s2, "blocked-down").await;
+    assert!(wait_for(|| async { rejected(&v_engine, "blocked").await == 2 }, 2000).await);
+    sleep_ms(50).await;
+    assert!(!v_gcs.has("blocked-up"));
+    assert!(!v_drone.has("blocked-down"));
+
+    let v_rec = v_engine.recreate(&a("A"), &a("u1")).await;
+    assert_eq!(v_rec, json!({ "en": true, "ready": true }));
+    let v_row = &v_engine.list(None).await[0];
+    assert_eq!(v_row["socket1"]["port"], v_s1);
+    assert_eq!(v_row["socket2"]["port"], v_s2);
+    assert_eq!(v_row["blocked"], true);
+    assert_eq!(v_row["ready"], true);
+
+    v_gcs.send(v_s2, "blocked-down-2").await;
+    v_drone.send(v_s1, "blocked-up-2").await;
+    assert!(wait_for(|| async { rejected(&v_engine, "blocked").await == 4 }, 2000).await);
+    sleep_ms(50).await;
+    assert!(!v_gcs.has("blocked-up-2"));
+    assert!(!v_drone.has("blocked-down-2"));
+
+    // unblock: traffic flows again
+    v_engine.block(&a("A"), &a("u1"), false).await;
+    v_drone.send(v_s1, "free-up").await;
+    assert!(v_gcs.got("free-up", 2000).await);
+    v_engine.shutdown().await;
+}
+
+#[tokio::test]
+async fn idle_pair_of_an_offline_unit_closes_with_reason_idle_online_one_is_kept() {
+    let v_clock = FakeClock::new();
+    let (v_engine, _) = make_engine(json!({}), EngineDeps { now: Some(v_clock.clock()), ..Default::default() });
+    let v_events = record(&v_engine);
+    v_engine.open(OpenParams::new("A", "off").owner("S1")).await;
+    v_engine.open(OpenParams::new("A", "on").owner("S1")).await;
+    v_engine.mark_offline(&a("A"), &a("off")).await;
+
+    // tick the reaper every interval up to just past idle_timeout_s
+    for _ in 0..5 {
+        v_clock.advance(60 * 1000);
+        v_engine.reap().await;
+    }
+    assert!(closed_json(&v_events).is_empty(), "not yet past idle_timeout_s");
+    v_clock.advance(60 * 1000);
+    v_engine.reap().await;
+
+    assert_eq!(closed_json(&v_events), [json!({ "account": "A", "unit": "off", "owner": "S1", "reason": "idle" })]);
+    let v_units: Vec<Value> = v_engine.list(None).await.iter().map(|r| r["unit"].clone()).collect();
+    assert_eq!(v_units, [json!("on")]);
+    v_engine.shutdown().await;
+}
+
+#[tokio::test]
+async fn reaper_gap_above_3x_interval_recreates_every_pair() {
+    let v_clock = FakeClock::new();
+    let (v_engine, _) = make_engine(json!({}), EngineDeps { now: Some(v_clock.clock()), ..Default::default() });
+    let v_events = record(&v_engine);
+    let v_a = v_engine.open(OpenParams::new("A", "u1")).await;
+    v_engine.open(OpenParams::new("B", "u2")).await;
+
+    // a normal tick does nothing
+    v_clock.advance(60 * 1000);
+    v_engine.reap().await;
+    assert!(v_events.lock().unwrap().is_empty());
+
+    // host suspended for 4 intervals
+    v_clock.advance(4 * 60 * 1000);
+    v_engine.reap().await;
+    let v_recreated: Vec<PairEvent> = v_events.lock().unwrap().clone();
+    assert_eq!(v_recreated.len(), 2);
+    for e in &v_recreated {
+        assert!(matches!(e, PairEvent::Recreated { reason, ready: true, .. } if reason == "suspend"), "{:?}", e);
+    }
+    let v_row = &v_engine.list(Some(&a("A"))).await[0];
+    assert_eq!(v_row["socket1"]["port"], v_a["socket1"]["port"]);
+    assert_eq!(v_row["ready"], true);
+    v_engine.shutdown().await;
+}
+
+#[tokio::test]
+async fn not_ready_pair_whose_port_was_taken_closes_with_recreate_failed() {
+    let v_clock = FakeClock::new();
+    let (v_engine, _) = make_engine(json!({}), EngineDeps { now: Some(v_clock.clock()), ..Default::default() });
+    let v_events = record(&v_engine);
+    let v_r = v_engine.open(OpenParams::new("A", "u1").owner("S1")).await;
+    // simulate a socket dying underneath us and its port being stolen
+    assert!(v_engine.break_socket(&a("A"), &a("u1"), 1).await);
+    let _v_squatter = std::net::UdpSocket::bind((HOST, port_of(&v_r, "socket1"))).unwrap();
+
+    v_clock.advance(60 * 1000);
+    v_engine.reap().await;
+    assert_eq!(
+        closed_json(&v_events),
+        [json!({ "account": "A", "unit": "u1", "owner": "S1", "reason": "recreate_failed" })]
+    );
+    assert_eq!(v_engine.stats().await["pairs"], 0);
+    assert!(can_bind(port_of(&v_r, "socket2")), "socket2 port released");
+    v_engine.shutdown().await;
+}
+
+#[tokio::test]
+async fn rate_limit_drops_above_max_pps_per_socket_and_counts_it() {
+    let v_clock = FakeClock::new();
+    let (v_engine, _) = make_engine(
+        json!({ "max_pps_per_socket": 5 }),
+        EngineDeps { now: Some(v_clock.clock()), ..Default::default() },
+    );
+    let v_drone = Udp::local().await;
+    let v_r = v_engine.open(OpenParams::new("A", "u1")).await;
+    for i in 0..20 {
+        v_drone.send(port_of(&v_r, "socket1"), format!("pkt{}", i)).await;
+    }
+    let fn_rx = || async { v_engine.list(None).await[0]["socket1"]["rx"]["pkts"].as_u64().unwrap() };
+    assert!(
+        wait_for(|| async { fn_rx().await + rejected(&v_engine, "rate_limit").await == 20 }, 2000).await,
+        "all 20 datagrams seen"
+    );
+    assert_eq!(fn_rx().await, 5);
+    assert_eq!(rejected(&v_engine, "rate_limit").await, 15);
+    assert_eq!(v_engine.list(None).await[0]["socket1"]["dropped"]["rate_limit"], 15);
+
+    // next 1 s window lets traffic through again
+    v_clock.advance(1000);
+    v_drone.send(port_of(&v_r, "socket1"), "later").await;
+    assert!(wait_for(|| async { fn_rx().await == 6 }, 2000).await);
+    v_engine.shutdown().await;
+}
+
+#[tokio::test]
+async fn rate_limit_on_bytes_per_second() {
+    let v_clock = FakeClock::new();
+    let (v_engine, _) = make_engine(
+        json!({ "max_bps_per_socket": 100 }),
+        EngineDeps { now: Some(v_clock.clock()), ..Default::default() },
+    );
+    let v_drone = Udp::local().await;
+    let v_r = v_engine.open(OpenParams::new("A", "u1")).await;
+    for _ in 0..5 {
+        v_drone.send(port_of(&v_r, "socket1"), "x".repeat(40)).await;
+    }
+    let fn_rx = || async { v_engine.list(None).await[0]["socket1"]["rx"]["pkts"].as_u64().unwrap() };
+    assert!(wait_for(|| async { fn_rx().await + rejected(&v_engine, "rate_limit").await == 5 }, 2000).await);
+    assert_eq!(fn_rx().await, 2);
+    assert_eq!(rejected(&v_engine, "rate_limit").await, 3);
+    v_engine.shutdown().await;
+}
+
+struct TestPolicy {
+    m_seen: Arc<Mutex<Vec<(u8, String)>>>,
+    m_cap: Value,
+}
+
+impl PairPolicy for TestPolicy {
+    fn hook(&mut self, p_side: u8, p_from: SocketAddr, p_buf: &[u8], p_ctx: &mut PolicyCtx) -> Verdict {
+        let v_text = String::from_utf8_lossy(p_buf).into_owned();
+        self.m_seen.lock().unwrap().push((p_side, v_text.clone()));
+        if v_text == "evil" {
+            return Verdict::drop("drop");
+        }
+        p_ctx.set_peer(p_side, Some(p_from));
+        Verdict::Forward
+    }
+
+    fn reply(&self) -> serde_json::Map<String, Value> {
+        let mut m = serde_json::Map::new();
+        m.insert("cap".into(), self.m_cap.clone());
+        m.insert("policy".into(), json!("test"));
+        m
+    }
+}
+
+#[tokio::test]
+async fn policy_hook_can_drop_and_add_fields_to_the_open_reply() {
+    let v_seen = Arc::new(Mutex::new(Vec::new()));
+    let v_seen2 = v_seen.clone();
+    let v_factory: HookFactory = Arc::new(move |_info: &HookInfo, p_opts: &Value| {
+        Box::new(TestPolicy { m_seen: v_seen2.clone(), m_cap: p_opts["cap"].clone() }) as Box<dyn PairPolicy>
+    });
+    let (v_engine, _) = make_engine(json!({}), EngineDeps { hook_factory: Some(v_factory), ..Default::default() });
+    let v_drone = Udp::local().await;
+    let v_gcs = Udp::local().await;
+    let v_r = v_engine.open(OpenParams::new("A", "u1").opts(json!({ "cap": 7 }))).await;
+    assert_eq!(v_r["en"], true);
+    assert_eq!(v_r["cap"], 7);
+    assert_eq!(v_r["policy"], "test");
+    learn_peers(&v_engine, &v_r, &v_drone, &v_gcs).await;
+    v_drone.send(port_of(&v_r, "socket1"), "evil").await;
+    assert!(wait_for(|| async { rejected(&v_engine, "policy").await == 1 }, 2000).await);
+    assert!(!v_gcs.has("evil"));
+    assert_eq!(v_seen.lock().unwrap()[0], (2, "hello-from-gcs".to_string()));
+    v_engine.shutdown().await;
+}
+
+#[tokio::test]
+async fn close_emits_admin_close_and_frees_the_ports_shutdown_closes_everything() {
+    let (v_engine, _) = make_engine(json!({}), EngineDeps::default());
+    let v_events = record(&v_engine);
+    let v_r = v_engine.open(OpenParams::new("A", "u1").owner("S1")).await;
+    let v_r2 = v_engine.open(OpenParams::new("A", "u2").owner("S1")).await;
+    assert_eq!(v_engine.close(&a("A"), &a("u1"), None).await, json!({ "en": false }));
+    assert_eq!(
+        closed_json(&v_events),
+        [json!({ "account": "A", "unit": "u1", "owner": "S1", "reason": "admin_close" })]
+    );
+    assert!(can_bind(port_of(&v_r, "socket1")));
+    assert!(can_bind(port_of(&v_r, "socket2")));
+    assert!(v_engine.reaper_running().await);
+
+    v_engine.shutdown().await;
+    assert_eq!(v_engine.stats().await["pairs"], 0);
+    assert!(can_bind(port_of(&v_r2, "socket1")));
+    assert!(!v_engine.reaper_running().await);
+    assert_eq!(v_engine.open(OpenParams::new("A", "u3")).await, json!({ "en": false, "error": "shutdown" }));
+}
+
+#[tokio::test]
+async fn reaper_stops_when_no_pairs_are_left_and_restarts_on_open() {
+    let (v_engine, _) = make_engine(json!({}), EngineDeps::default());
+    v_engine.open(OpenParams::new("A", "u1")).await;
+    assert!(v_engine.reaper_running().await);
+    v_engine.close(&a("A"), &a("u1"), None).await;
+    v_engine.reap().await;
+    assert!(!v_engine.reaper_running().await);
+    v_engine.open(OpenParams::new("A", "u1")).await;
+    assert!(v_engine.reaper_running().await);
+    v_engine.shutdown().await;
+}
+
+#[tokio::test]
+async fn open_validates_account_and_unit_and_numeric_names_work() {
+    let (v_engine, _) = make_engine(json!({}), EngineDeps::default());
+    assert_eq!(v_engine.open(OpenParams::new("", "u1")).await, json!({ "en": false, "error": "bad_request" }));
+    assert_eq!(v_engine.open(OpenParams::new("A", Value::Null)).await, json!({ "en": false, "error": "bad_request" }));
+    let v_r = v_engine.open(OpenParams::new(7, 12)).await;
+    assert_eq!(v_r["en"], true);
+    // 12 and 12.0 are the same unit, like in JavaScript
+    let v_again = v_engine.open(OpenParams::new(7, 12.0)).await;
+    assert_eq!(v_again["pair_id"], v_r["pair_id"]);
+    assert_eq!(v_engine.list(Some(&json!(7))).await.len(), 1);
+    v_engine.shutdown().await;
+}
+
+#[test]
+fn invalid_port_range_is_refused() {
+    let v_cfg = engine_config(json!({ "udp_port_range": [5, 2] }));
+    let e = RelayPairs::new(&v_cfg, EngineDeps::default()).err().unwrap();
+    assert!(e.contains("invalid udp_port_range"), "{}", e);
+}

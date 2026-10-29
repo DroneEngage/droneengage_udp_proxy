@@ -1,0 +1,39 @@
+[package]
+name = "droneengage-udp-proxy"
+version = "0.2.0"
+edition = "2021"
+description = "DroneEngage standalone UDP relay server (MAVLink relay between de_mavlink and a third-party GCS)."
+license = "UNLICENSED"
+publish = false
+
+[lib]
+name = "droneengage_udp_proxy"
+path = "src/lib.rs"
+
+[[bin]]
+name = "droneengage-udp-proxy"
+path = "src/main.rs"
+
+[dependencies]
+base64 = "0.22"
+ed25519-dalek = { version = "2.1", features = ["pkcs8", "pem", "rand_core"] }
+futures-util = { version = "0.3", default-features = false, features = ["sink", "std"] }
+hmac = "0.12"
+indexmap = "2"
+rand = "0.8"
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12", "logging"] }
+rustls-pki-types = { version = "1.9", features = ["std"] }
+serde_json = { version = "1", features = ["preserve_order"] }
+sha2 = "0.10"
+socket2 = "0.6"
+subtle = "2.5"
+tokio = { version = "1", features = ["full"] }
+tokio-rustls = { version = "0.26", default-features = false, features = ["ring", "tls12", "logging"] }
+tokio-tungstenite = "0.30"
+
+[dev-dependencies]
+tempfile = "3"
+
+[profile.release]
+lto = true
+codegen-units = 1

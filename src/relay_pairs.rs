@@ -1,0 +1,1424 @@
+//! Pair engine of the UDP relay server.
+//!
+//! A pair is two UDP sockets bound inside udp_port_range. A datagram that
+//! arrives on socket1 is sent out of socket2 to socket2's peer and the other
+//! way round. Peers are learned from inbound traffic by the per-pair policy
+//! hook. The default policy (gcs_policy.rs) keeps js_udp_proxy.js's
+//! last-sender behaviour on socket1 and pins socket2 per gcs_peer_policy.
+//!
+//! A hook returns Forward; Consume (handled, e.g. a DEU1 hello: not
+//! forwarded, not counted); or Drop(reason), where a reason other than
+//! "drop" names the rejected.<reason> counter (e.g. gcs_not_allowed).
+//!
+//! Pairs are keyed by (account, unit).
+//!
+//! Events:
+//!   closed    {account, unit, owner, reason}  reason: idle | recreate_failed | admin_close | owner_lost
+//!   recreated {account, unit, owner, reason, ready}  reason: suspend | not_ready | manual
+//!   changed   {account, unit, owner, socket1, socket2}  a restored lease got new ports;
+//!             emitted when its owner is back (owner_back)
+//!
+//! With a state store (state_file) every change to a pair's lease is saved,
+//! and restore() re-binds the saved leases on start (§2.5).
+//!
+//! All pair state lives behind one async mutex, so every operation (and every
+//! datagram) runs to completion before the next one starts, like the
+//! original single-threaded Node.js engine.
+
+use indexmap::IndexMap;
+use rand::RngCore;
+use serde_json::{json, Map, Value};
+use socket2::{Domain, Protocol, Socket, Type};
+use std::collections::{HashMap, HashSet};
+use std::net::{Ipv4Addr, SocketAddr};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex as StdMutex, Weak};
+use std::time::Duration;
+use tokio::net::UdpSocket;
+use tokio::sync::Mutex;
+use tokio::task::JoinHandle;
+
+use crate::config::Config;
+use crate::gcs_policy::{wants_token, GcsPolicy};
+use crate::state_store::StateStore;
+use crate::util::{js_parse_int, js_strict_eq, js_to_string};
+use crate::{null_log, Clock, LogFn};
+
+pub const SIDE_UNIT: u8 = 1;
+pub const SIDE_GCS: u8 = 2;
+
+const RATE_WINDOW_MS: i64 = 1000;
+const SUSPEND_FACTOR: i64 = 3;
+const DROP_DEFAULT: &str = "drop";
+
+pub const CLOSE_IDLE: &str = "idle";
+pub const CLOSE_RECREATE_FAILED: &str = "recreate_failed";
+pub const CLOSE_ADMIN: &str = "admin_close";
+pub const CLOSE_OWNER_LOST: &str = "owner_lost";
+
+const REJECTED_COUNTERS: [&str; 10] = [
+    "rate_limit",
+    "policy",
+    "blocked",
+    "no_peer",
+    "no_ports",
+    "gcs_not_allowed",
+    "gcs_unpinned",
+    "unit_unpinned",
+    "unit_bad_hello",
+    "token_required",
+];
+
+// ----------------------------------------------------------------------
+// policy hook interface
+// ----------------------------------------------------------------------
+
+/// What a policy hook decided for one inbound datagram.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Verdict {
+    Forward,
+    /// handled by the policy (e.g. a hello): not forwarded, not counted
+    Consume,
+    /// dropped and counted as rejected.<reason> ("drop" counts as policy)
+    Drop(String),
+}
+
+impl Verdict {
+    pub fn drop(p_reason: &str) -> Verdict {
+        Verdict::Drop(p_reason.to_string())
+    }
+}
+
+/// The pair as seen by its policy: the peers of both sockets, and a flag the
+/// policy raises when its persisted state changed (state_file).
+pub struct PolicyCtx<'a> {
+    m_peers: &'a mut [Option<SocketAddr>; 2],
+    m_changed: bool,
+}
+
+impl<'a> PolicyCtx<'a> {
+    pub fn new(p_peers: &'a mut [Option<SocketAddr>; 2]) -> Self {
+        PolicyCtx { m_peers: p_peers, m_changed: false }
+    }
+
+    /// p_side: SIDE_UNIT (socket1) or SIDE_GCS (socket2)
+    pub fn get_peer(&self, p_side: u8) -> Option<SocketAddr> {
+        self.m_peers[(p_side as usize).clamp(1, 2) - 1]
+    }
+
+    pub fn set_peer(&mut self, p_side: u8, p_peer: Option<SocketAddr>) {
+        self.m_peers[(p_side as usize).clamp(1, 2) - 1] = p_peer;
+    }
+
+    pub fn notify_change(&mut self) {
+        self.m_changed = true;
+    }
+
+    pub fn changed(&self) -> bool {
+        self.m_changed
+    }
+}
+
+/// Per-pair policy. Only `hook` is required.
+pub trait PairPolicy: Send {
+    /// Called for every inbound datagram that passed the rate limit.
+    fn hook(&mut self, p_side: u8, p_from: SocketAddr, p_buf: &[u8], p_ctx: &mut PolicyCtx) -> Verdict;
+    /// Extra fields for the open reply (e.g. tk).
+    fn reply(&self) -> Map<String, Value> {
+        Map::new()
+    }
+    /// peer_allow
+    fn allow(&mut self, _p_ips: &Value, _p_ctx: &mut PolicyCtx) -> bool {
+        false
+    }
+    /// peer_reset ('gcs' | 'unit')
+    fn reset(&mut self, _p_side: &str, _p_ctx: &mut PolicyCtx) -> bool {
+        false
+    }
+    /// a later open of the same pair
+    fn reopen(&mut self, _p_opts: &Value, _p_ctx: &mut PolicyCtx) {}
+    /// state saved with the lease (Null = nothing)
+    fn export(&self) -> Value {
+        Value::Null
+    }
+    /// state restored from the lease
+    fn import(&mut self, _p_state: &Value, _p_ctx: &mut PolicyCtx) {}
+    /// `pinned` in list rows (Null = none)
+    fn describe(&self, _p_ctx: &PolicyCtx) -> Value {
+        Value::Null
+    }
+}
+
+/// What a hook factory knows about the pair it builds a policy for.
+#[derive(Debug, Clone)]
+pub struct HookInfo {
+    pub account: Value,
+    pub group: Option<Value>,
+    pub unit: Value,
+    pub pair_id: String,
+}
+
+/// hookFactory(ctx, opts): builds the policy of a new pair. opts are the open
+/// request's fields ({} for a restored lease).
+pub type HookFactory = Arc<dyn Fn(&HookInfo, &Value) -> Box<dyn PairPolicy> + Send + Sync>;
+
+// ----------------------------------------------------------------------
+// events
+// ----------------------------------------------------------------------
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum PairEvent {
+    Closed { account: Value, unit: Value, owner: Option<String>, reason: String },
+    Recreated { account: Value, unit: Value, owner: Option<String>, reason: String, ready: bool },
+    Changed { account: Value, unit: Value, owner: Option<String>, socket1: Value, socket2: Value },
+}
+
+impl PairEvent {
+    pub fn name(&self) -> &'static str {
+        match self {
+            PairEvent::Closed { .. } => "closed",
+            PairEvent::Recreated { .. } => "recreated",
+            PairEvent::Changed { .. } => "changed",
+        }
+    }
+
+    pub fn to_json(&self) -> Value {
+        let mut m = Map::new();
+        let (account, unit, owner) = match self {
+            PairEvent::Closed { account, unit, owner, .. }
+            | PairEvent::Recreated { account, unit, owner, .. }
+            | PairEvent::Changed { account, unit, owner, .. } => (account, unit, owner),
+        };
+        m.insert("account".into(), account.clone());
+        m.insert("unit".into(), unit.clone());
+        if let Some(o) = owner {
+            m.insert("owner".into(), json!(o));
+        }
+        match self {
+            PairEvent::Closed { reason, .. } => {
+                m.insert("reason".into(), json!(reason));
+            }
+            PairEvent::Recreated { reason, ready, .. } => {
+                m.insert("reason".into(), json!(reason));
+                m.insert("ready".into(), json!(ready));
+            }
+            PairEvent::Changed { socket1, socket2, .. } => {
+                m.insert("socket1".into(), socket1.clone());
+                m.insert("socket2".into(), socket2.clone());
+            }
+        }
+        Value::Object(m)
+    }
+}
+
+pub type Listener = Arc<dyn Fn(&PairEvent) + Send + Sync>;
+
+// ----------------------------------------------------------------------
+// engine
+// ----------------------------------------------------------------------
+
+/// Optional dependencies of RelayPairs.
+#[derive(Default)]
+pub struct EngineDeps {
+    /// ms clock, injectable for tests
+    pub now: Option<Clock>,
+    pub hook_factory: Option<HookFactory>,
+    pub log: Option<LogFn>,
+    /// default from config.state_file (empty = none)
+    pub state_store: Option<StateStore>,
+}
+
+/// Parameters of RelayPairs::open.
+#[derive(Debug, Clone)]
+pub struct OpenParams {
+    pub account: Value,
+    pub group: Option<Value>,
+    pub unit: Value,
+    pub owner: Option<String>,
+    /// requested ports, 0 = any
+    pub p1: Value,
+    pub p2: Value,
+    /// the open request's fields, passed to the policy hook
+    pub opts: Value,
+}
+
+impl OpenParams {
+    pub fn new(p_account: impl Into<Value>, p_unit: impl Into<Value>) -> OpenParams {
+        OpenParams {
+            account: p_account.into(),
+            group: None,
+            unit: p_unit.into(),
+            owner: None,
+            p1: json!(0),
+            p2: json!(0),
+            opts: json!({}),
+        }
+    }
+
+    pub fn owner(mut self, p_owner: &str) -> Self {
+        self.owner = Some(p_owner.to_string());
+        self
+    }
+
+    pub fn group(mut self, p_group: impl Into<Value>) -> Self {
+        self.group = Some(p_group.into());
+        self
+    }
+
+    pub fn ports(mut self, p_p1: impl Into<Value>, p_p2: impl Into<Value>) -> Self {
+        self.p1 = p_p1.into();
+        self.p2 = p_p2.into();
+        self
+    }
+
+    pub fn opts(mut self, p_opts: Value) -> Self {
+        self.opts = p_opts;
+        self
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct RestoreResult {
+    pub restored: u64,
+    pub moved: u64,
+    pub dropped: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PairInfo {
+    pub owner: Option<String>,
+    pub online: bool,
+}
+
+#[derive(Default, Clone, Copy)]
+struct Counter {
+    pkts: u64,
+    bytes: u64,
+}
+
+impl Counter {
+    fn to_json(self) -> Value {
+        json!({ "pkts": self.pkts, "bytes": self.bytes })
+    }
+}
+
+struct Side {
+    m_port: u16,
+    m_sock: Option<Arc<UdpSocket>>,
+    m_task: Option<JoinHandle<()>>,
+    /// bumped on every attach; a receive task of an older socket is ignored
+    m_gen: u64,
+    m_last_access: i64,
+    m_rx: Counter,
+    m_tx: Counter,
+    m_dropped_rate_limit: u64,
+    m_win_start: i64,
+    m_win_pkts: u64,
+    m_win_bytes: u64,
+}
+
+impl Side {
+    fn new(p_port: u16) -> Side {
+        Side {
+            m_port: p_port,
+            m_sock: None,
+            m_task: None,
+            m_gen: 0,
+            m_last_access: 0,
+            m_rx: Counter::default(),
+            m_tx: Counter::default(),
+            m_dropped_rate_limit: 0,
+            m_win_start: 0,
+            m_win_pkts: 0,
+            m_win_bytes: 0,
+        }
+    }
+
+    /// Stops receiving; the socket is closed once the returned task is gone.
+    fn close(&mut self) -> Option<JoinHandle<()>> {
+        self.m_sock = None;
+        self.m_task.take().inspect(|t| t.abort())
+    }
+}
+
+struct Pair {
+    m_key: String,
+    m_serial: u64,
+    m_account: Value,
+    m_group: Option<Value>,
+    m_unit: Value,
+    m_owner: Option<String>,
+    m_pair_id: String,
+    m_created: i64,
+    m_last_access: i64,
+    m_online: bool,
+    m_blocked: bool,
+    m_ready: bool,
+    m_sides: [Side; 2],
+    m_peers: [Option<SocketAddr>; 2],
+    m_policy: Box<dyn PairPolicy>,
+}
+
+impl Pair {
+    fn last_access(&self) -> i64 {
+        self.m_last_access.max(self.m_sides[0].m_last_access).max(self.m_sides[1].m_last_access)
+    }
+
+    /// Closes both sockets (ports stay reserved); peers are forgotten.
+    fn close_sides(&mut self) -> Vec<JoinHandle<()>> {
+        self.m_peers = [None, None];
+        self.m_sides.iter_mut().filter_map(Side::close).collect()
+    }
+}
+
+/// A bound, not yet attached socket.
+struct Bound {
+    m_port: u16,
+    m_sock: std::net::UdpSocket,
+}
+
+struct State {
+    m_pairs: IndexMap<String, Pair>,
+    /// ports owned (bound or reserved) by this engine
+    m_used_ports: HashSet<u16>,
+    m_port_cursor: u16,
+    /// owner -> time its control link was lost
+    m_lost_owners: HashMap<Option<String>, i64>,
+    /// owner -> keys whose ports moved at restore
+    m_pending_changed: HashMap<Option<String>, Vec<String>>,
+    m_rejected: Vec<(String, u64)>,
+    m_reaper: Option<JoinHandle<()>>,
+    m_last_tick: i64,
+    m_restoring: bool,
+    m_next_serial: u64,
+}
+
+impl State {
+    fn reject(&mut self, p_reason: &str) {
+        match self.m_rejected.iter_mut().find(|(k, _)| k == p_reason) {
+            Some((_, v)) => *v += 1,
+            None => self.m_rejected.push((p_reason.to_string(), 1)),
+        }
+    }
+}
+
+struct Engine {
+    m_state: Mutex<State>,
+    m_now: Clock,
+    m_hook_factory: HookFactory,
+    m_log: LogFn,
+    m_store: Option<StateStore>,
+    m_listeners: StdMutex<Vec<(u64, Listener)>>,
+    m_next_listener: AtomicU64,
+    m_shutdown: AtomicBool,
+
+    m_port_lo: u16,
+    m_port_hi: u16,
+    m_bind_ip: Ipv4Addr,
+    m_announce_host: String,
+    m_allow_fixed_port: bool,
+    m_buffer_bytes: usize,
+    m_idle_timeout_ms: i64,
+    m_reaper_interval_ms: i64,
+    m_owner_grace_ms: i64,
+    m_max_pps: f64,
+    m_max_bps: f64,
+    m_require_unit_token: bool,
+}
+
+/// `parseInt(p_value, 10)` as a port, or 0.
+fn to_port(p_value: Option<&Value>) -> u16 {
+    match js_parse_int(p_value) {
+        Some(p) if p > 0 && p < 65536 => p as u16,
+        _ => 0,
+    }
+}
+
+/// The (account, unit) key of a pair.
+pub fn pair_key(p_account: &Value, p_unit: &Value) -> String {
+    format!("{}\u{0}{}", js_to_string(p_account), js_to_string(p_unit))
+}
+
+/// Binds one udp4 socket (no SO_REUSEADDR, so a port held by anyone else
+/// fails). None on any bind error.
+fn bind_socket(p_ip: Ipv4Addr, p_port: u16, p_buffer_bytes: usize) -> Option<std::net::UdpSocket> {
+    let v_sock = Socket::new(Domain::IPV4, Type::DGRAM, Some(Protocol::UDP)).ok()?;
+    v_sock.bind(&SocketAddr::from((p_ip, p_port)).into()).ok()?;
+    if p_buffer_bytes > 0 {
+        // the kernel silently caps to rmem_max / wmem_max
+        let _ = v_sock.set_recv_buffer_size(p_buffer_bytes);
+        let _ = v_sock.set_send_buffer_size(p_buffer_bytes);
+    }
+    v_sock.set_nonblocking(true).ok()?;
+    Some(v_sock.into())
+}
+
+async fn join_all(p_tasks: Vec<JoinHandle<()>>) {
+    for t in p_tasks {
+        let _ = t.await;
+    }
+}
+
+fn peer_json(p_peer: &Option<SocketAddr>) -> Value {
+    match p_peer {
+        Some(a) => json!({ "address": a.ip().to_string(), "port": a.port() }),
+        None => Value::Null,
+    }
+}
+
+/// The pair engine. Cheap to clone; all clones share one engine.
+#[derive(Clone)]
+pub struct RelayPairs {
+    m: Arc<Engine>,
+}
+
+impl RelayPairs {
+    /// @param p_config the configuration (see server.config)
+    /// @param p_deps   now, hook_factory, log, state_store
+    pub fn new(p_config: &Config, p_deps: EngineDeps) -> Result<RelayPairs, String> {
+        let v_range = match &p_config.udp_port_range {
+            Value::Array(a) => a.clone(),
+            _ => vec![json!(40000), json!(40999)],
+        };
+        let v_lo = to_port(v_range.first());
+        let v_hi = to_port(v_range.get(1));
+        if v_lo == 0 || v_hi < v_lo {
+            return Err(format!("invalid udp_port_range {}", Value::Array(v_range)));
+        }
+        let v_bind_ip: Ipv4Addr = p_config
+            .udp_bind_ip
+            .parse()
+            .map_err(|_| format!("invalid udp_bind_ip {:?} (an IPv4 address is required)", p_config.udp_bind_ip))?;
+        let v_log = p_deps.log.unwrap_or_else(null_log);
+        let v_store = p_deps.state_store.or_else(|| {
+            (!p_config.state_file.is_empty())
+                .then(|| StateStore::new(p_config.resolve(&p_config.state_file), Some(v_log.clone())))
+        });
+        let v_policy_name = p_config.gcs_peer_policy.clone();
+        let v_hook_factory = p_deps.hook_factory.unwrap_or_else(|| {
+            Arc::new(move |_info: &HookInfo, p_opts: &Value| {
+                Box::new(GcsPolicy::new(p_opts, v_policy_name.as_deref())) as Box<dyn PairPolicy>
+            })
+        });
+        let v_announce_host =
+            if p_config.udp_bind_ip == "0.0.0.0" { p_config.public_host.clone() } else { p_config.udp_bind_ip.clone() };
+        let v_engine = Engine {
+            m_state: Mutex::new(State {
+                m_pairs: IndexMap::new(),
+                m_used_ports: HashSet::new(),
+                m_port_cursor: v_lo,
+                m_lost_owners: HashMap::new(),
+                m_pending_changed: HashMap::new(),
+                m_rejected: REJECTED_COUNTERS.iter().map(|k| (k.to_string(), 0)).collect(),
+                m_reaper: None,
+                m_last_tick: 0,
+                m_restoring: false,
+                m_next_serial: 1,
+            }),
+            m_now: p_deps.now.unwrap_or_else(|| Arc::new(crate::util::now_ms)),
+            m_hook_factory: v_hook_factory,
+            m_log: v_log,
+            m_store: v_store,
+            m_listeners: StdMutex::new(Vec::new()),
+            m_next_listener: AtomicU64::new(1),
+            m_shutdown: AtomicBool::new(false),
+            m_port_lo: v_lo,
+            m_port_hi: v_hi,
+            m_bind_ip: v_bind_ip,
+            m_announce_host: v_announce_host,
+            m_allow_fixed_port: p_config.allow_fixed_port,
+            m_buffer_bytes: p_config.udp_buffer_bytes as usize,
+            m_idle_timeout_ms: (p_config.idle_timeout_s * 1000.0) as i64,
+            m_reaper_interval_ms: (p_config.reaper_interval_s * 1000.0) as i64,
+            m_owner_grace_ms: (p_config.owner_grace_s * 1000.0) as i64,
+            m_max_pps: p_config.max_pps_per_socket,
+            m_max_bps: p_config.max_bps_per_socket,
+            m_require_unit_token: p_config.require_unit_token,
+        };
+        Ok(RelayPairs { m: Arc::new(v_engine) })
+    }
+
+    // ------------------------------------------------------------------
+    // events
+    // ------------------------------------------------------------------
+
+    /// Registers an event listener; it runs synchronously inside the engine
+    /// and must not call back into it. @returns an id for off().
+    pub fn on(&self, p_listener: impl Fn(&PairEvent) + Send + Sync + 'static) -> u64 {
+        let v_id = self.m.m_next_listener.fetch_add(1, Ordering::Relaxed);
+        self.m.m_listeners.lock().unwrap().push((v_id, Arc::new(p_listener)));
+        v_id
+    }
+
+    pub fn off(&self, p_id: u64) {
+        self.m.m_listeners.lock().unwrap().retain(|(id, _)| *id != p_id);
+    }
+
+    /// Delivers p_event to every listener.
+    pub fn emit(&self, p_event: &PairEvent) {
+        let v_listeners: Vec<Listener> = self.m.m_listeners.lock().unwrap().iter().map(|(_, l)| l.clone()).collect();
+        for l in v_listeners {
+            l(p_event);
+        }
+    }
+
+    fn log(&self, p_text: &str) {
+        (self.m.m_log)(p_text);
+    }
+
+    fn now(&self) -> i64 {
+        (self.m.m_now)()
+    }
+
+    fn is_shutdown(&self) -> bool {
+        self.m.m_shutdown.load(Ordering::SeqCst)
+    }
+
+    // ------------------------------------------------------------------
+    // public API
+    // ------------------------------------------------------------------
+
+    /// Opens (or reuses) the pair of (account, unit).
+    /// @returns {en:true, socket1, socket2, pair_id, ...hook reply} | {en:false, error}
+    pub async fn open(&self, p_params: OpenParams) -> Value {
+        let fn_missing = |v: &Value| v.is_null() || v.as_str() == Some("");
+        if fn_missing(&p_params.account) || fn_missing(&p_params.unit) {
+            return json!({ "en": false, "error": "bad_request" });
+        }
+        if self.is_shutdown() {
+            return json!({ "en": false, "error": "shutdown" });
+        }
+        let mut st = self.m.m_state.lock().await;
+        self.open_locked(&mut st, p_params).await
+    }
+
+    pub async fn close(&self, p_account: &Value, p_unit: &Value, p_reason: Option<&str>) -> Value {
+        let mut st = self.m.m_state.lock().await;
+        self.close_pair(&mut st, &pair_key(p_account, p_unit), p_reason.unwrap_or(CLOSE_ADMIN)).await;
+        json!({ "en": false })
+    }
+
+    pub async fn block(&self, p_account: &Value, p_unit: &Value, p_blocked: bool) -> Value {
+        let mut st = self.m.m_state.lock().await;
+        let Some(v_pair) = st.m_pairs.get_mut(&pair_key(p_account, p_unit)) else {
+            return json!({ "applied": false });
+        };
+        v_pair.m_blocked = p_blocked;
+        self.persist(&st);
+        json!({ "applied": true })
+    }
+
+    pub async fn mark_offline(&self, p_account: &Value, p_unit: &Value) {
+        let mut st = self.m.m_state.lock().await;
+        if let Some(v_pair) = st.m_pairs.get_mut(&pair_key(p_account, p_unit)) {
+            v_pair.m_online = false;
+        }
+    }
+
+    pub async fn mark_online(&self, p_account: &Value, p_unit: &Value) {
+        let v_now = self.now();
+        let mut st = self.m.m_state.lock().await;
+        if let Some(v_pair) = st.m_pairs.get_mut(&pair_key(p_account, p_unit)) {
+            v_pair.m_online = true;
+            v_pair.m_last_access = v_now;
+        }
+    }
+
+    /// The owner's control link is gone: its pairs keep forwarding for
+    /// owner_grace_s, then close with reason owner_lost unless owner_back().
+    pub async fn owner_lost(&self, p_owner: &str) {
+        let v_now = self.now();
+        let mut st = self.m.m_state.lock().await;
+        st.m_lost_owners.entry(Some(p_owner.to_string())).or_insert(v_now);
+    }
+
+    pub async fn owner_back(&self, p_owner: &str) {
+        let v_owner = Some(p_owner.to_string());
+        let mut st = self.m.m_state.lock().await;
+        st.m_lost_owners.remove(&v_owner);
+        let Some(v_moved) = st.m_pending_changed.remove(&v_owner) else {
+            return;
+        };
+        for v_key in v_moved {
+            let Some(v_pair) = st.m_pairs.get(&v_key) else { continue };
+            if v_pair.m_owner != v_owner {
+                continue;
+            }
+            self.emit(&PairEvent::Changed {
+                account: v_pair.m_account.clone(),
+                unit: v_pair.m_unit.clone(),
+                owner: v_pair.m_owner.clone(),
+                socket1: self.socket_config(&v_pair.m_sides[0]),
+                socket2: self.socket_config(&v_pair.m_sides[1]),
+            });
+        }
+    }
+
+    pub async fn is_owner_lost(&self, p_owner: &str) -> bool {
+        self.m.m_state.lock().await.m_lost_owners.contains_key(&Some(p_owner.to_string()))
+    }
+
+    /// peer_allow: adds GCS IPs to the pair's allowlist. @returns {applied}
+    pub async fn peer_allow(&self, p_account: &Value, p_unit: &Value, p_ips: &Value) -> Value {
+        let mut st = self.m.m_state.lock().await;
+        let Some(v_pair) = st.m_pairs.get_mut(&pair_key(p_account, p_unit)) else {
+            return json!({ "applied": false });
+        };
+        let mut v_ctx = PolicyCtx::new(&mut v_pair.m_peers);
+        let v_applied = v_pair.m_policy.allow(p_ips, &mut v_ctx);
+        if v_ctx.changed() {
+            self.persist(&st);
+        }
+        json!({ "applied": v_applied })
+    }
+
+    /// peer_reset: unpins one side ('gcs' | 'unit'). @returns {applied}
+    pub async fn peer_reset(&self, p_account: &Value, p_unit: &Value, p_side: &str) -> Value {
+        let mut st = self.m.m_state.lock().await;
+        let Some(v_pair) = st.m_pairs.get_mut(&pair_key(p_account, p_unit)) else {
+            return json!({ "applied": false });
+        };
+        let mut v_ctx = PolicyCtx::new(&mut v_pair.m_peers);
+        let v_applied = v_pair.m_policy.reset(p_side, &mut v_ctx);
+        if v_ctx.changed() {
+            self.persist(&st);
+        }
+        json!({ "applied": v_applied })
+    }
+
+    /// @returns {owner, online} of the pair, or None.
+    pub async fn get_pair_info(&self, p_account: &Value, p_unit: &Value) -> Option<PairInfo> {
+        let st = self.m.m_state.lock().await;
+        st.m_pairs.get(&pair_key(p_account, p_unit)).map(|p| PairInfo { owner: p.m_owner.clone(), online: p.m_online })
+    }
+
+    /// sync: the owner's listed units (by key, or bare unit names) are marked
+    /// online, its other pairs offline. @returns (kept, dropped) as {account, unit}.
+    pub async fn sync_owner(
+        &self,
+        p_owner: &str,
+        p_keys: &HashSet<String>,
+        p_names: &HashSet<String>,
+    ) -> (Vec<Value>, Vec<Value>) {
+        let v_now = self.now();
+        let mut st = self.m.m_state.lock().await;
+        let mut v_kept = Vec::new();
+        let mut v_dropped = Vec::new();
+        for v_pair in st.m_pairs.values_mut() {
+            if v_pair.m_owner.as_deref() != Some(p_owner) {
+                continue;
+            }
+            let v_ref = json!({ "account": v_pair.m_account, "unit": v_pair.m_unit });
+            if p_keys.contains(&v_pair.m_key) || p_names.contains(&js_to_string(&v_pair.m_unit)) {
+                v_pair.m_online = true;
+                v_pair.m_last_access = v_now;
+                v_kept.push(v_ref);
+            } else {
+                v_pair.m_online = false;
+                v_dropped.push(v_ref);
+            }
+        }
+        (v_kept, v_dropped)
+    }
+
+    /// Closes and rebinds the pair on the same ports, keeping the block.
+    /// @returns {en, ready}
+    pub async fn recreate(&self, p_account: &Value, p_unit: &Value) -> Value {
+        let v_key = pair_key(p_account, p_unit);
+        let mut st = self.m.m_state.lock().await;
+        if !st.m_pairs.contains_key(&v_key) {
+            return json!({ "en": false, "error": "not_found" });
+        }
+        let v_ready = self.recreate_pair(&mut st, &v_key, "manual").await;
+        json!({ "en": true, "ready": v_ready })
+    }
+
+    /// list rows, optionally of one account.
+    pub async fn list(&self, p_account: Option<&Value>) -> Vec<Value> {
+        let st = self.m.m_state.lock().await;
+        let v_account = p_account.filter(|a| !a.is_null());
+        st.m_pairs
+            .values()
+            .filter(|p| v_account.map(|a| js_strict_eq(&p.m_account, a)).unwrap_or(true))
+            .map(|p| self.row(p))
+            .collect()
+    }
+
+    pub async fn stats(&self) -> Value {
+        let st = self.m.m_state.lock().await;
+        let v_size = (self.m.m_port_hi - self.m.m_port_lo) as usize + 1;
+        let v_rejected: Map<String, Value> = st.m_rejected.iter().map(|(k, v)| (k.clone(), json!(v))).collect();
+        json!({
+            "pairs": st.m_pairs.len(),
+            "ports_free": v_size - st.m_used_ports.len(),
+            "rejected": v_rejected,
+        })
+    }
+
+    /// Runs one reaper pass. Called by the timer; public so tests can drive it
+    /// with a fake clock.
+    pub async fn reap(&self) {
+        if self.is_shutdown() {
+            return;
+        }
+        let mut st = self.m.m_state.lock().await;
+        self.reap_locked(&mut st).await;
+        if st.m_pairs.is_empty() {
+            Self::stop_reaper(&mut st);
+        }
+    }
+
+    /// True while the reaper timer runs (it stops when no pairs are left).
+    pub async fn reaper_running(&self) -> bool {
+        self.m.m_state.lock().await.m_reaper.is_some()
+    }
+
+    /// Closes every pair without emitting events or touching the state file
+    /// (the next start restores from it).
+    pub async fn shutdown(&self) {
+        self.m.m_shutdown.store(true, Ordering::SeqCst);
+        let mut st = self.m.m_state.lock().await;
+        Self::stop_reaper(&mut st);
+        let v_pairs = std::mem::take(&mut st.m_pairs);
+        for (_, mut v_pair) in v_pairs {
+            Self::release_pair(&mut st, &mut v_pair).await;
+        }
+    }
+
+    /// Test helper: closes one socket of a pair underneath the engine, as if
+    /// it died, and marks the pair not ready. p_side: 1 or 2.
+    #[doc(hidden)]
+    pub async fn break_socket(&self, p_account: &Value, p_unit: &Value, p_side: u8) -> bool {
+        let mut st = self.m.m_state.lock().await;
+        let Some(v_pair) = st.m_pairs.get_mut(&pair_key(p_account, p_unit)) else {
+            return false;
+        };
+        let v_idx = (p_side as usize).clamp(1, 2) - 1;
+        let v_task = v_pair.m_sides[v_idx].close();
+        v_pair.m_peers[v_idx] = None;
+        v_pair.m_ready = false;
+        join_all(v_task.into_iter().collect()).await;
+        true
+    }
+
+    // ------------------------------------------------------------------
+    // open / close
+    // ------------------------------------------------------------------
+
+    async fn open_locked(&self, st: &mut State, p_params: OpenParams) -> Value {
+        let v_key = pair_key(&p_params.account, &p_params.unit);
+        let v_p1 = self.normalise_requested_port(&p_params.p1);
+        let v_p2 = self.normalise_requested_port(&p_params.p2);
+        let v_opts = &p_params.opts;
+
+        // require_unit_token: units that can't carry the token (old de_mavlink) are refused
+        if self.m.m_require_unit_token && !wants_token(v_opts) {
+            st.reject("token_required");
+            return json!({ "en": false, "error": "token_required" });
+        }
+
+        if let Some(v_pair) = st.m_pairs.get(&v_key) {
+            let v_compatible =
+                (v_p1 == 0 || v_p1 == v_pair.m_sides[0].m_port) && (v_p2 == 0 || v_p2 == v_pair.m_sides[1].m_port);
+            if v_compatible {
+                if !v_pair.m_ready {
+                    self.recreate_pair(st, &v_key, "not_ready").await;
+                }
+                if !st.m_pairs[&v_key].m_ready {
+                    self.close_pair(st, &v_key, CLOSE_RECREATE_FAILED).await;
+                    return json!({ "en": false, "error": "recreate_failed" });
+                }
+                let v_now = self.now();
+                let v_pair = st.m_pairs.get_mut(&v_key).unwrap();
+                let mut v_ctx = PolicyCtx::new(&mut v_pair.m_peers);
+                v_pair.m_policy.reopen(v_opts, &mut v_ctx);
+                if p_params.owner.is_some() {
+                    v_pair.m_owner = p_params.owner.clone();
+                }
+                if p_params.group.is_some() {
+                    v_pair.m_group = p_params.group.clone();
+                }
+                v_pair.m_online = true;
+                v_pair.m_last_access = v_now;
+                self.persist(st);
+                return self.open_reply(&st.m_pairs[&v_key]);
+            }
+            // different ports: replace the pair
+            let mut v_old = st.m_pairs.shift_remove(&v_key).unwrap();
+            Self::release_pair(st, &mut v_old).await;
+        }
+
+        let Some(v_b1) = self.alloc_and_bind(st, v_p1) else {
+            st.reject("no_ports");
+            return json!({ "en": false, "error": "no_ports" });
+        };
+        let Some(v_b2) = self.alloc_and_bind(st, v_p2) else {
+            st.m_used_ports.remove(&v_b1.m_port);
+            st.reject("no_ports");
+            return json!({ "en": false, "error": "no_ports" });
+        };
+        if self.is_shutdown() {
+            st.m_used_ports.remove(&v_b1.m_port);
+            st.m_used_ports.remove(&v_b2.m_port);
+            return json!({ "en": false, "error": "shutdown" });
+        }
+
+        let (v_port1, v_port2) = (v_b1.m_port, v_b2.m_port);
+        self.create_pair(st, v_key.clone(), &p_params, v_b1, v_b2, v_opts, None);
+        self.persist(st);
+        self.log(&format!(
+            "pair opened {}/{} {}<->{}",
+            js_to_string(&p_params.account),
+            js_to_string(&p_params.unit),
+            v_port1,
+            v_port2
+        ));
+        self.open_reply(&st.m_pairs[&v_key])
+    }
+
+    /// Builds, wires and registers a pair on two bound sockets. p_lease
+    /// (restore) carries the saved pair_id/created/blocked/policy state.
+    #[allow(clippy::too_many_arguments)]
+    fn create_pair(
+        &self,
+        st: &mut State,
+        p_key: String,
+        p_params: &OpenParams,
+        p_bound1: Bound,
+        p_bound2: Bound,
+        p_opts: &Value,
+        p_lease: Option<&Value>,
+    ) {
+        let v_now = self.now();
+        let v_lease = p_lease.cloned().unwrap_or_else(|| json!({}));
+        let v_pair_id = match v_lease.get("pair_id") {
+            Some(Value::String(s)) => s.clone(),
+            _ => {
+                let mut b = [0u8; 8];
+                rand::thread_rng().fill_bytes(&mut b);
+                b.iter().map(|x| format!("{:02x}", x)).collect()
+            }
+        };
+        let v_created =
+            v_lease.get("created").and_then(Value::as_f64).filter(|f| f.is_finite()).map(|f| f as i64).unwrap_or(v_now);
+        let v_info = HookInfo {
+            account: p_params.account.clone(),
+            group: p_params.group.clone(),
+            unit: p_params.unit.clone(),
+            pair_id: v_pair_id.clone(),
+        };
+        let v_policy = (self.m.m_hook_factory)(&v_info, p_opts);
+        let v_serial = st.m_next_serial;
+        st.m_next_serial += 1;
+        let mut v_pair = Pair {
+            m_key: p_key.clone(),
+            m_serial: v_serial,
+            m_account: p_params.account.clone(),
+            m_group: p_params.group.clone(),
+            m_unit: p_params.unit.clone(),
+            m_owner: p_params.owner.clone(),
+            m_pair_id: v_pair_id,
+            m_created: v_created,
+            m_last_access: v_now,
+            m_online: true,
+            m_blocked: v_lease.get("blocked") == Some(&Value::Bool(true)),
+            m_ready: true,
+            m_sides: [Side::new(p_bound1.m_port), Side::new(p_bound2.m_port)],
+            m_peers: [None, None],
+            m_policy: v_policy,
+        };
+        if let Some(v_state) = v_lease.get("policy").filter(|p| p.is_object()) {
+            let mut v_ctx = PolicyCtx::new(&mut v_pair.m_peers);
+            v_pair.m_policy.import(v_state, &mut v_ctx);
+        }
+        let v_ok1 = self.attach_socket(&mut v_pair, 0, p_bound1.m_sock);
+        let v_ok2 = self.attach_socket(&mut v_pair, 1, p_bound2.m_sock);
+        v_pair.m_ready = v_ok1 && v_ok2;
+        st.m_pairs.insert(p_key, v_pair);
+        self.start_reaper(st);
+    }
+
+    fn open_reply(&self, p_pair: &Pair) -> Value {
+        let mut v_reply = p_pair.m_policy.reply();
+        v_reply.insert("en".into(), json!(true));
+        v_reply.insert("socket1".into(), self.socket_config(&p_pair.m_sides[0]));
+        v_reply.insert("socket2".into(), self.socket_config(&p_pair.m_sides[1]));
+        v_reply.insert("pair_id".into(), json!(p_pair.m_pair_id));
+        Value::Object(v_reply)
+    }
+
+    async fn close_pair(&self, st: &mut State, p_key: &str, p_reason: &str) {
+        let Some(mut v_pair) = st.m_pairs.shift_remove(p_key) else {
+            return;
+        };
+        Self::release_pair(st, &mut v_pair).await;
+        self.persist(st);
+        self.log(&format!(
+            "pair closed {}/{} reason {}",
+            js_to_string(&v_pair.m_account),
+            js_to_string(&v_pair.m_unit),
+            p_reason
+        ));
+        self.emit(&PairEvent::Closed {
+            account: v_pair.m_account.clone(),
+            unit: v_pair.m_unit.clone(),
+            owner: v_pair.m_owner.clone(),
+            reason: p_reason.to_string(),
+        });
+    }
+
+    /// Closes both sockets and frees both ports; returns once they are closed.
+    async fn release_pair(st: &mut State, p_pair: &mut Pair) {
+        p_pair.m_ready = false;
+        let v_tasks = p_pair.close_sides();
+        for v_side in &p_pair.m_sides {
+            st.m_used_ports.remove(&v_side.m_port);
+        }
+        join_all(v_tasks).await;
+    }
+
+    // ------------------------------------------------------------------
+    // state_file
+    // ------------------------------------------------------------------
+
+    fn leases(st: &State) -> Vec<Value> {
+        st.m_pairs
+            .values()
+            .map(|p| {
+                let mut m = Map::new();
+                m.insert("account".into(), p.m_account.clone());
+                if let Some(g) = &p.m_group {
+                    m.insert("group".into(), g.clone());
+                }
+                m.insert("unit".into(), p.m_unit.clone());
+                if let Some(o) = &p.m_owner {
+                    m.insert("owner".into(), json!(o));
+                }
+                m.insert("p1".into(), json!(p.m_sides[0].m_port));
+                m.insert("p2".into(), json!(p.m_sides[1].m_port));
+                m.insert("blocked".into(), json!(p.m_blocked));
+                m.insert("created".into(), json!(p.m_created));
+                m.insert("pair_id".into(), json!(p.m_pair_id));
+                m.insert("policy".into(), p.m_policy.export());
+                Value::Object(m)
+            })
+            .collect()
+    }
+
+    /// Saves every lease (no-op without a state store, while restoring, or
+    /// after shutdown, which must keep the file for the next start).
+    fn persist(&self, st: &State) {
+        let Some(v_store) = &self.m.m_store else { return };
+        if st.m_restoring || self.is_shutdown() {
+            return;
+        }
+        if let Err(e) = v_store.save(&Self::leases(st)) {
+            self.log(&format!("state file write failed: {}", e));
+        }
+    }
+
+    /// Re-binds the saved leases (state_file) on start. Each lease gets its
+    /// saved ports when they are free and inside the range, otherwise new
+    /// ones; its owner then has owner_grace_s to come back and sync, and a
+    /// lease whose ports moved is announced with 'changed' when it does.
+    pub async fn restore(&self) -> RestoreResult {
+        let mut v_result = RestoreResult::default();
+        let Some(v_store) = &self.m.m_store else {
+            return v_result;
+        };
+        let v_leases = v_store.load();
+        let mut st = self.m.m_state.lock().await;
+        st.m_restoring = true;
+        for v_lease in &v_leases {
+            if !v_lease.is_object() {
+                continue;
+            }
+            let (Some(v_account), Some(v_unit)) = (v_lease.get("account"), v_lease.get("unit")) else {
+                continue;
+            };
+            let v_key = pair_key(v_account, v_unit);
+            if st.m_pairs.contains_key(&v_key) {
+                continue;
+            }
+            let v_b1 = self.bind_saved(&mut st, v_lease.get("p1"));
+            let v_b2 = if v_b1.is_some() { self.bind_saved(&mut st, v_lease.get("p2")) } else { None };
+            let (Some(v_b1), Some(v_b2)) = (v_b1, v_b2) else {
+                // the bound socket (if any) closes when dropped here
+                v_result.dropped += 1;
+                self.log(&format!("lease {}/{} dropped: no ports", js_to_string(v_account), js_to_string(v_unit)));
+                continue;
+            };
+            let v_owner = v_lease.get("owner").filter(|o| !o.is_null()).map(js_to_string);
+            let mut v_params = OpenParams::new(v_account.clone(), v_unit.clone());
+            v_params.group = v_lease.get("group").cloned();
+            v_params.owner = v_owner.clone();
+            let (v_port1, v_port2) = (v_b1.m_port, v_b2.m_port);
+            self.create_pair(&mut st, v_key.clone(), &v_params, v_b1, v_b2, &json!({}), Some(v_lease));
+            v_result.restored += 1;
+
+            let fn_same = |p: Option<&Value>, port: u16| p.and_then(Value::as_f64) == Some(port as f64);
+            if !fn_same(v_lease.get("p1"), v_port1) || !fn_same(v_lease.get("p2"), v_port2) {
+                v_result.moved += 1;
+                let v_list = st.m_pending_changed.entry(v_owner.clone()).or_default();
+                if !v_list.contains(&v_key) {
+                    v_list.push(v_key.clone());
+                }
+                self.log(&format!(
+                    "lease {}/{} moved to {}<->{}",
+                    js_to_string(v_account),
+                    js_to_string(v_unit),
+                    v_port1,
+                    v_port2
+                ));
+            }
+            // awaiting its owner: closes with owner_lost unless the owner syncs in time
+            let v_now = self.now();
+            st.m_lost_owners.entry(v_owner).or_insert(v_now);
+        }
+        st.m_restoring = false;
+        self.persist(&st);
+        v_result
+    }
+
+    fn bind_saved(&self, st: &mut State, p_port: Option<&Value>) -> Option<Bound> {
+        let v_port = to_port(p_port);
+        if v_port != 0 && self.in_range(v_port) && !st.m_used_ports.contains(&v_port) {
+            if let Some(v_res) = self.try_bind(st, v_port) {
+                return Some(v_res);
+            }
+        }
+        self.alloc_and_bind(st, 0)
+    }
+
+    // ------------------------------------------------------------------
+    // ports
+    // ------------------------------------------------------------------
+
+    fn in_range(&self, p_port: u16) -> bool {
+        p_port >= self.m.m_port_lo && p_port <= self.m.m_port_hi
+    }
+
+    /// A requested port is honoured only when fixed ports are allowed and it
+    /// is inside the range; anything else means "any port".
+    fn normalise_requested_port(&self, p_value: &Value) -> u16 {
+        let v_port = to_port(Some(p_value));
+        if v_port == 0 || !self.m.m_allow_fixed_port || !self.in_range(v_port) {
+            return 0;
+        }
+        v_port
+    }
+
+    /// Reserves and binds a port: the requested one if free, otherwise the
+    /// next free in-range port. The bind result is the truth (another process
+    /// may hold a port we think is free). None when the range is exhausted.
+    fn alloc_and_bind(&self, st: &mut State, p_requested: u16) -> Option<Bound> {
+        if p_requested != 0 && !st.m_used_ports.contains(&p_requested) {
+            if let Some(v_res) = self.try_bind(st, p_requested) {
+                return Some(v_res);
+            }
+        }
+        let v_size = (self.m.m_port_hi - self.m.m_port_lo) as usize + 1;
+        for _ in 0..v_size {
+            let v_port = st.m_port_cursor;
+            st.m_port_cursor = if v_port >= self.m.m_port_hi { self.m.m_port_lo } else { v_port + 1 };
+            if st.m_used_ports.contains(&v_port) {
+                continue;
+            }
+            if let Some(v_res) = self.try_bind(st, v_port) {
+                return Some(v_res);
+            }
+        }
+        None
+    }
+
+    fn try_bind(&self, st: &mut State, p_port: u16) -> Option<Bound> {
+        let v_sock = bind_socket(self.m.m_bind_ip, p_port, self.m.m_buffer_bytes)?;
+        st.m_used_ports.insert(p_port);
+        Some(Bound { m_port: p_port, m_sock: v_sock })
+    }
+
+    // ------------------------------------------------------------------
+    // data path
+    // ------------------------------------------------------------------
+
+    /// Starts receiving on p_sock for side p_idx. False if the socket can't
+    /// be registered with the runtime.
+    fn attach_socket(&self, p_pair: &mut Pair, p_idx: usize, p_sock: std::net::UdpSocket) -> bool {
+        let v_side = &mut p_pair.m_sides[p_idx];
+        let v_sock = match UdpSocket::from_std(p_sock) {
+            Ok(s) => Arc::new(s),
+            Err(e) => {
+                self.log(&format!("udp socket error {}: {}", v_side.m_port, e));
+                return false;
+            }
+        };
+        v_side.m_gen += 1;
+        v_side.m_sock = Some(v_sock.clone());
+        v_side.m_task = Some(tokio::spawn(recv_loop(
+            Arc::downgrade(&self.m),
+            v_sock,
+            p_pair.m_key.clone(),
+            p_pair.m_serial,
+            p_idx,
+            v_side.m_gen,
+            v_side.m_port,
+        )));
+        true
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn on_datagram(
+        &self,
+        st: &mut State,
+        p_key: &str,
+        p_serial: u64,
+        p_idx: usize,
+        p_gen: u64,
+        p_buf: &[u8],
+        p_from: SocketAddr,
+    ) {
+        let v_now = self.now();
+        let State { m_pairs, .. } = st;
+        let Some(v_pair) = m_pairs.get_mut(p_key) else { return };
+        if v_pair.m_serial != p_serial || v_pair.m_sides[p_idx].m_gen != p_gen {
+            return;
+        }
+        let v_side = &mut v_pair.m_sides[p_idx];
+        if !self.rate_allow(v_side, p_buf.len(), v_now) {
+            v_side.m_dropped_rate_limit += 1;
+            st.reject("rate_limit");
+            return;
+        }
+        v_side.m_rx.pkts += 1;
+        v_side.m_rx.bytes += p_buf.len() as u64;
+        v_side.m_last_access = v_now;
+
+        let mut v_ctx = PolicyCtx::new(&mut v_pair.m_peers);
+        let v_verdict = v_pair.m_policy.hook(p_idx as u8 + 1, p_from, p_buf, &mut v_ctx);
+        let v_changed = v_ctx.changed();
+
+        let v_reject = match v_verdict {
+            Verdict::Consume => None,
+            Verdict::Drop(r) => Some(if r.is_empty() || r == DROP_DEFAULT { "policy".to_string() } else { r }),
+            Verdict::Forward if v_pair.m_blocked => Some("blocked".to_string()),
+            Verdict::Forward => {
+                let v_other_idx = 1 - p_idx;
+                let v_peer = v_pair.m_peers[v_other_idx];
+                let v_other = &mut v_pair.m_sides[v_other_idx];
+                match (&v_other.m_sock, v_peer) {
+                    (Some(v_sock), Some(v_peer)) => {
+                        v_other.m_tx.pkts += 1;
+                        v_other.m_tx.bytes += p_buf.len() as u64;
+                        let _ = v_sock.try_send_to(p_buf, v_peer);
+                        None
+                    }
+                    _ => Some("no_peer".to_string()),
+                }
+            }
+        };
+        if let Some(r) = v_reject {
+            st.reject(&r);
+        }
+        if v_changed {
+            self.persist(st);
+        }
+    }
+
+    /// 1 s windows on the engine clock; 0 limits are disabled.
+    fn rate_allow(&self, p_side: &mut Side, p_len: usize, p_now: i64) -> bool {
+        let (v_pps, v_bps) = (self.m.m_max_pps, self.m.m_max_bps);
+        if v_pps <= 0.0 && v_bps <= 0.0 {
+            return true;
+        }
+        if p_now - p_side.m_win_start >= RATE_WINDOW_MS || p_now < p_side.m_win_start {
+            p_side.m_win_start = p_now;
+            p_side.m_win_pkts = 0;
+            p_side.m_win_bytes = 0;
+        }
+        if v_pps > 0.0 && (p_side.m_win_pkts + 1) as f64 > v_pps {
+            return false;
+        }
+        if v_bps > 0.0 && (p_side.m_win_bytes + p_len as u64) as f64 > v_bps {
+            return false;
+        }
+        p_side.m_win_pkts += 1;
+        p_side.m_win_bytes += p_len as u64;
+        true
+    }
+
+    fn socket_config(&self, p_side: &Side) -> Value {
+        json!({ "address": self.m.m_announce_host, "port": p_side.m_port })
+    }
+
+    fn row(&self, p_pair: &Pair) -> Value {
+        let fn_sum = |f: fn(&Side) -> Counter| {
+            let (a, b) = (f(&p_pair.m_sides[0]), f(&p_pair.m_sides[1]));
+            Counter { pkts: a.pkts + b.pkts, bytes: a.bytes + b.bytes }.to_json()
+        };
+        let fn_side_row = |i: usize| {
+            let s = &p_pair.m_sides[i];
+            json!({
+                "address": self.m.m_announce_host,
+                "port": s.m_port,
+                "peer": peer_json(&p_pair.m_peers[i]),
+                "rx": s.m_rx.to_json(),
+                "tx": s.m_tx.to_json(),
+                "dropped": { "rate_limit": s.m_dropped_rate_limit },
+            })
+        };
+        // describe() only reads the peers; it gets a scratch copy
+        let mut v_peers = p_pair.m_peers;
+        let v_pinned = p_pair.m_policy.describe(&PolicyCtx::new(&mut v_peers));
+        let mut m = Map::new();
+        m.insert("account".into(), p_pair.m_account.clone());
+        if let Some(g) = &p_pair.m_group {
+            m.insert("group".into(), g.clone());
+        }
+        m.insert("unit".into(), p_pair.m_unit.clone());
+        if let Some(o) = &p_pair.m_owner {
+            m.insert("owner".into(), json!(o));
+        }
+        m.insert("pair_id".into(), json!(p_pair.m_pair_id));
+        m.insert("socket1".into(), fn_side_row(0));
+        m.insert("socket2".into(), fn_side_row(1));
+        m.insert("ready".into(), json!(p_pair.m_ready));
+        m.insert("blocked".into(), json!(p_pair.m_blocked));
+        m.insert("created".into(), json!(p_pair.m_created));
+        m.insert("last_access".into(), json!(p_pair.last_access()));
+        m.insert("online".into(), json!(p_pair.m_online));
+        m.insert("pinned".into(), v_pinned);
+        m.insert("rx".into(), fn_sum(|s| s.m_rx));
+        m.insert("tx".into(), fn_sum(|s| s.m_tx));
+        Value::Object(m)
+    }
+
+    // ------------------------------------------------------------------
+    // recreate / reaper
+    // ------------------------------------------------------------------
+
+    /// Closes both sockets and rebinds the same ports. Ports stay reserved
+    /// throughout; peers are re-learned. @returns the new ready state.
+    async fn recreate_pair(&self, st: &mut State, p_key: &str, p_reason: &str) -> bool {
+        let Some(v_pair) = st.m_pairs.get_mut(p_key) else {
+            return false;
+        };
+        v_pair.m_ready = false;
+        join_all(v_pair.close_sides()).await;
+        let mut v_ready = true;
+        for i in 0..2 {
+            let v_ok = match bind_socket(self.m.m_bind_ip, v_pair.m_sides[i].m_port, self.m.m_buffer_bytes) {
+                Some(s) => self.attach_socket(v_pair, i, s),
+                None => false,
+            };
+            v_ready &= v_ok;
+        }
+        v_pair.m_ready = v_ready;
+        self.emit(&PairEvent::Recreated {
+            account: v_pair.m_account.clone(),
+            unit: v_pair.m_unit.clone(),
+            owner: v_pair.m_owner.clone(),
+            reason: p_reason.to_string(),
+            ready: v_ready,
+        });
+        v_ready
+    }
+
+    async fn reap_locked(&self, st: &mut State) {
+        let v_now = self.now();
+        let v_gap = v_now - st.m_last_tick;
+        let v_suspended = st.m_last_tick != 0 && v_gap > SUSPEND_FACTOR * self.m.m_reaper_interval_ms;
+        st.m_last_tick = v_now;
+
+        let v_pairs: Vec<(String, u64)> = st.m_pairs.values().map(|p| (p.m_key.clone(), p.m_serial)).collect();
+        if v_suspended {
+            self.log(&format!(
+                "reaper gap {}s: host was suspended, recreating all pairs",
+                (v_gap as f64 / 1000.0).round()
+            ));
+            for (v_key, _) in &v_pairs {
+                self.recreate_pair(st, v_key, "suspend").await;
+            }
+        }
+
+        for (v_key, v_serial) in &v_pairs {
+            let Some(v_pair) = st.m_pairs.get(v_key).filter(|p| p.m_serial == *v_serial) else {
+                continue;
+            };
+            if !v_pair.m_ready && !self.recreate_pair(st, v_key, "not_ready").await {
+                self.close_pair(st, v_key, CLOSE_RECREATE_FAILED).await;
+                continue;
+            }
+            let v_pair = &st.m_pairs[v_key];
+            if let Some(v_lost_at) = st.m_lost_owners.get(&v_pair.m_owner) {
+                if v_now - v_lost_at > self.m.m_owner_grace_ms {
+                    self.close_pair(st, v_key, CLOSE_OWNER_LOST).await;
+                    continue;
+                }
+            }
+            let v_pair = &st.m_pairs[v_key];
+            if !v_pair.m_online && v_now - v_pair.last_access() > self.m.m_idle_timeout_ms {
+                self.close_pair(st, v_key, CLOSE_IDLE).await;
+            }
+        }
+
+        // forget lost owners whose grace ran out and who have no pairs left
+        let v_grace = self.m.m_owner_grace_ms;
+        let State { m_lost_owners, m_pairs, .. } = st;
+        m_lost_owners.retain(|v_owner, v_lost_at| {
+            v_now - *v_lost_at <= v_grace || m_pairs.values().any(|p| &p.m_owner == v_owner)
+        });
+    }
+
+    fn start_reaper(&self, st: &mut State) {
+        if st.m_reaper.is_some() || self.is_shutdown() {
+            return;
+        }
+        st.m_last_tick = self.now();
+        let v_engine = Arc::downgrade(&self.m);
+        let v_period = Duration::from_millis(self.m.m_reaper_interval_ms.max(1) as u64);
+        st.m_reaper = Some(tokio::spawn(async move {
+            loop {
+                tokio::time::sleep(v_period).await;
+                let Some(v_engine) = v_engine.upgrade() else { return };
+                RelayPairs { m: v_engine }.reap().await;
+            }
+        }));
+    }
+
+    fn stop_reaper(st: &mut State) {
+        if let Some(t) = st.m_reaper.take() {
+            t.abort();
+        }
+        st.m_last_tick = 0;
+    }
+}
+
+async fn recv_loop(
+    p_engine: Weak<Engine>,
+    p_sock: Arc<UdpSocket>,
+    p_key: String,
+    p_serial: u64,
+    p_idx: usize,
+    p_gen: u64,
+    p_port: u16,
+) {
+    let mut v_buf = vec![0u8; 65536];
+    loop {
+        let v_res = p_sock.recv_from(&mut v_buf).await;
+        let Some(v_engine) = p_engine.upgrade() else { return };
+        let v_pairs = RelayPairs { m: v_engine };
+        match v_res {
+            Ok((n, v_from)) => {
+                let mut st = v_pairs.m.m_state.lock().await;
+                v_pairs.on_datagram(&mut st, &p_key, p_serial, p_idx, p_gen, &v_buf[..n], v_from);
+            }
+            Err(e) => {
+                // ICMP port-unreachable from an earlier send shows up here; keep receiving
+                if !matches!(e.kind(), std::io::ErrorKind::ConnectionRefused | std::io::ErrorKind::ConnectionReset) {
+                    v_pairs.log(&format!("udp socket error {}: {}", p_port, e));
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+            }
+        }
+    }
+}

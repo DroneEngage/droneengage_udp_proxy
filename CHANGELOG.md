@@ -2,6 +2,23 @@
 
 Major changes to the DroneEngage UDP relay server, newest first.
 
+## [0.2.0] - Unreleased
+
+The server is rewritten in Rust (tokio, tokio-tungstenite, rustls). It is a
+drop-in replacement for the Node.js version:
+
+- **Unchanged:** the control API messages, the S2S handshake (HMAC and
+  Ed25519), `server.config` and `server.config.local`, `--config=<file>`, and
+  the `state_file` format. Leases saved by 0.1.0 are restored by 0.2.0.
+- **Build and run:** `cargo build --release` builds
+  `target/release/droneengage-udp-proxy`. `scripts/run_relay.sh` builds it when
+  it's missing and runs it. Node.js and `npm install` are no longer needed.
+- **Paths:** relative paths in the configuration resolve against the working
+  directory. `run_relay.sh` and the systemd unit use the checkout root, which
+  is where 0.1.0 resolved them.
+- **Tests:** the Node test suites are ported to `cargo test`. There is a new
+  wss (TLS) end-to-end test.
+
 ## [0.1.0] - Unreleased
 
 First version: the UDP proxy split out of droneengage_server

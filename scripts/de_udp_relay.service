@@ -3,6 +3,7 @@
 #   sudo cp scripts/de_udp_relay.service /etc/systemd/system/
 #   (edit User=, WorkingDirectory= and ExecStart= for your checkout)
 #   sudo systemctl daemon-reload && sudo systemctl enable --now de_udp_relay
+# Build once first: cargo build --release (run_relay.sh also builds when the binary is missing)
 # Logs: journalctl -u de_udp_relay -f
 [Unit]
 Description=DroneEngage UDP relay server

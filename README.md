@@ -13,16 +13,21 @@ Design: `droneengage_server/wiki/UdpRelayServer.md` (epic GL-0059).
 control API with owner lifecycle (TASK-51), GCS-side peer pinning (TASK-53),
 the unit-side token (TASK-55) and lease persistence (TASK-56) are in.
 
+The server is written in Rust (tokio). It was ported from the original
+Node.js implementation and keeps its wire protocol, configuration file and
+state file format, so comm servers and existing deployments work unchanged.
+
 | File | Role |
 |---|---|
-| `src/server.js` | entry point: config, kernel buffer check, engine, control server |
-| `src/relay_pairs.js` | pair engine (`RelayPairs`) |
-| `src/control_server.js` | wss control API (`ControlServer`) |
-| `src/gcs_policy.js` | default per-pair policy: GCS-side pinning (`gcs_peer_policy`) and the unit token |
-| `src/js_s2s_auth.js` | S2S handshake, ported from droneengage_storage_server |
-| `src/state_store.js` | atomic lease persistence (`state_file`) |
-| `src/js_config.js` | `server.config` + `server.config.local` loader, or `--config=<file>` |
-| `src/js_kernel_buffers.js` | `checkAndFixKernelBuffers` |
+| `src/main.rs` | entry point: config, kernel buffer check, engine, control server |
+| `src/relay_pairs.rs` | pair engine (`RelayPairs`) and the policy hook interface (`PairPolicy`) |
+| `src/control_server.rs` | wss control API (`ControlServer`) |
+| `src/gcs_policy.rs` | default per-pair policy: GCS-side pinning (`gcs_peer_policy`) and the unit token |
+| `src/s2s_auth.rs` | S2S handshake, ported from droneengage_storage_server |
+| `src/state_store.rs` | atomic lease persistence (`state_file`) |
+| `src/config.rs` | `server.config` + `server.config.local` loader, or `--config=<file>` |
+| `src/kernel_buffers.rs` | `check_and_fix_kernel_buffers` |
+| `src/util.rs`, `src/colors.rs` | JavaScript-compatible value coercion, timestamps, console colors |
 
 ## How it works
 
@@ -31,12 +36,13 @@ A **pair** is two UDP sockets bound inside `udp_port_range`, keyed by
 socket2's peer, and the other way round. A socket's peer is the last sender
 it heard from. Until a peer is known, datagrams to it are dropped.
 
-- **Policy hook:** each pair has a hook, `hook(side, rinfo, buf)`, called on
-  every inbound datagram. It returns `'forward'`, `'consume'` (handled, not
-  forwarded and not counted, e.g. a hello), or a drop reason that is counted
-  in `rejected.<reason>` (plain `'drop'` counts as `policy`). A custom
-  `hookFactory(ctx, opts)` can also add fields to the `open` reply. The default
-  is the GCS pinning policy (next section); the unit token plugs in here later.
+- **Policy hook:** each pair has a policy (`PairPolicy`) whose
+  `hook(side, from, buf, ctx)` is called on every inbound datagram. It returns
+  `Verdict::Forward`, `Verdict::Consume` (handled, not forwarded and not
+  counted, e.g. a hello), or `Verdict::Drop(reason)`, counted in
+  `rejected.<reason>` (plain `"drop"` counts as `policy`). A custom
+  `HookFactory` can also add fields to the `open` reply. The default is the
+  GCS pinning and unit token policy (next sections).
 - **Rate limits:** inbound traffic above `max_pps_per_socket` or
   `max_bps_per_socket`, counted in 1 s windows, is dropped and counted as
   `rejected.rate_limit`.
@@ -49,19 +55,22 @@ it heard from. Until a peer is known, datagrams to it are dropped.
     `recreate_failed`.
   - An idle pair closes with `idle` only when its unit is marked offline.
 
-```js
-const { RelayPairs } = require('./src/relay_pairs.js');
-const pairs = new RelayPairs(config, { now: Date.now });
-await pairs.open({ account, group, unit, owner, req: { p1: 0, p2: 0 }, opts: {} });
-//  -> { en:true, socket1:{address,port}, socket2:{address,port}, pair_id, ...hookReply }
-//  -> { en:false, error:'no_ports' }
-pairs.close(account, unit);            // { en:false }, emits closed/admin_close
-pairs.block(account, unit, true);      // { applied }
-pairs.markOffline(account, unit); pairs.markOnline(account, unit);
-await pairs.recreate(account, unit);   // same ports, keeps the block
-pairs.list(account?);  pairs.stats();  pairs.shutdown();
-pairs.on('closed', ({ account, unit, owner, reason }) => {});  // idle | recreate_failed | admin_close
-pairs.on('recreated', ({ account, unit, owner, reason, ready }) => {});
+```rust
+use droneengage_udp_proxy::{Config, EngineDeps, OpenParams, PairEvent, RelayPairs};
+let pairs = RelayPairs::new(&config, EngineDeps::default())?;
+pairs.open(OpenParams::new("A", "u1").owner("S1").ports(0, 0).opts(json!({}))).await;
+//  -> {en:true, socket1:{address,port}, socket2:{address,port}, pair_id, ...hook reply}
+//  -> {en:false, error:"no_ports"}
+pairs.close(&account, &unit, None).await;       // {en:false}, emits Closed/admin_close
+pairs.block(&account, &unit, true).await;       // {applied}
+pairs.mark_offline(&account, &unit).await;  pairs.mark_online(&account, &unit).await;
+pairs.recreate(&account, &unit).await;          // same ports, keeps the block
+pairs.list(None).await;  pairs.stats().await;  pairs.shutdown().await;
+pairs.on(|ev| match ev {
+    PairEvent::Closed { reason, .. } => {}      // idle | recreate_failed | admin_close | owner_lost
+    PairEvent::Recreated { ready, .. } => {}
+    PairEvent::Changed { .. } => {}
+});
 ```
 
 ### GCS-side pinning (socket2)
@@ -204,8 +213,13 @@ acts on its own pairs.
 
 `server.config` is JSON with comments and holds the shipped defaults. Put
 local overrides in `server.config.local` (gitignored). It is deep-merged on
-top: objects merge, while arrays and scalars are replaced. The result is
-exposed as `global.m_serverconfig.m_configuration`.
+top: objects merge, while arrays and scalars are replaced.
+
+Without `--config`, the relay reads `server.config` from its working
+directory. Relative paths in the configuration (`ssl_*`, key files,
+`s2s_shared_secret_file`, `state_file`) resolve against the working directory
+as well. `scripts/run_relay.sh` and the systemd unit start the relay in the
+checkout root, so the shipped `./...` paths work as before.
 
 | Key | Default | Meaning |
 |---|---|---|
@@ -224,7 +238,7 @@ exposed as `global.m_serverconfig.m_configuration`.
 | `idle_timeout_s` | `300` | idle time after which an offline unit's pair is closed |
 | `reaper_interval_s` | `60` | reaper period |
 | `owner_grace_s` | `120` | how long an owner's pairs keep forwarding after its control link drops |
-| `state_file` | `""` | lease file (e.g. `./data/leases.json`, relative to the repo); empty = in-memory only |
+| `state_file` | `""` | lease file (e.g. `./data/leases.json`, relative to the working directory); empty = in-memory only |
 | `gcs_peer_policy` | `"open"` in the shipped file; `allowlist_then_tofu` when unset | GCS-side pinning, see above |
 | `require_unit_token` | `false` | `true`: refuse units that don't advertise `cap: ["tk"]` (`token_required`) |
 | `max_pps_per_socket`, `max_bps_per_socket` | `2000`, `4000000` | inbound rate limits per socket, 0 = off |
@@ -241,7 +255,7 @@ the `/etc/sysctl.conf` line to apply.
 
 ```bash
 git clone <this repo> droneengage_udp_relay_server && cd droneengage_udp_relay_server
-npm install --omit=dev
+cargo build --release
 mkdir -p ssl_local && cp -r ../droneengage_storage_server/ssl_local/ssl_airgap ssl_local/   # or your own certs
 cp server.config server.config.local   # then edit: public_host, udp_port_range, server_id, ...
 scripts/run_relay.sh
@@ -269,28 +283,36 @@ scripts/run_relay.sh
 
 ## Run / test
 
-Requires Node.js ≥ 18. The only dependency is `ws`.
+Requires a Rust toolchain (stable) and a C compiler, which the `ring` crypto
+crate needs to build. TLS uses rustls, so OpenSSL isn't needed.
 
 ```bash
-npm install
+cargo build --release
 ```
 
 ```bash
-npm start
+target/release/droneengage-udp-proxy
 ```
 
 To run with a config file other than `server.config` (for example from the
 simulator), pass `--config=<file>`. A `<file>.local` next to it is merged on
-top.
+top. `-h` prints help and `-v` the version.
 
 ```bash
-node src/server.js --config=/path/to/relay.config
+target/release/droneengage-udp-proxy --config=/path/to/relay.config
 ```
 
 ```bash
-npm test
+cargo test
 ```
 
-The tests (`tests/test_pairs.js`, `tests/test_control.js`, `tests/test_s2s_auth.js`)
-use `node:test` with real UDP and WebSocket sockets on 127.0.0.1 and an
-injected fake clock.
+The unit tests live next to the code. The integration tests use real UDP and
+WebSocket sockets on 127.0.0.1 (and 127.0.0.2), with an injected fake clock:
+
+- `tests/pairs.rs`: the pair engine.
+- `tests/control.rs`: the control API, the S2S handshake, GCS pinning and the
+  unit token.
+- `tests/state_file.rs`: restarts of the real binary, and crash safety of the
+  state file.
+- `tests/tls.rs`: wss with a throwaway self-signed certificate. It is skipped
+  when the `openssl` command isn't installed.
