@@ -16,6 +16,10 @@ use std::sync::{Arc, Mutex};
 
 const BIN: &str = env!("CARGO_BIN_EXE_droneengage-udp-proxy");
 
+/// A child keeps copies of this process's sockets from fork until exec, so a
+/// spawn must not overlap a test that closes a port and binds it again.
+static SPAWN_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
 fn free_tcp_port() -> u16 {
     std::net::TcpListener::bind((HOST, 0)).unwrap().local_addr().unwrap().port()
 }
@@ -93,6 +97,7 @@ impl Drop for Proc {
 
 /// Starts the relay with --config=... and returns once the control API listens.
 async fn spawn_relay(p_config: &TestConfig, p_cwd: &Path) -> Proc {
+    let v_spawn = SPAWN_LOCK.lock().await;
     let mut v_child = Command::new(BIN)
         .arg(format!("--config={}", p_config.file.display()))
         .current_dir(p_cwd)
@@ -102,6 +107,7 @@ async fn spawn_relay(p_config: &TestConfig, p_cwd: &Path) -> Proc {
         .stderr(Stdio::piped())
         .spawn()
         .unwrap();
+    drop(v_spawn);
     let v_out = Arc::new(Mutex::new(String::new()));
     for v_pipe in [
         Box::new(v_child.stdout.take().unwrap()) as Box<dyn std::io::Read + Send>,
@@ -264,6 +270,7 @@ async fn restart_a_lease_whose_owner_never_comes_back_closes_after_owner_grace_s
     let v_dir = tempfile::tempdir().unwrap();
     let v_file = v_dir.path().join("leases.json");
     let v_cfg = engine_config(json!({ "udp_port_range": port_block(10), "owner_grace_s": 120 }));
+    let v_spawn = SPAWN_LOCK.lock().await;
     let fn_deps = || EngineDeps {
         now: Some(v_clock.clock()),
         state_store: Some(StateStore::new(&v_file, None)),
@@ -288,6 +295,7 @@ async fn restart_a_lease_whose_owner_never_comes_back_closes_after_owner_grace_s
     });
     let v_res = v_second.restore().await;
     assert_eq!((v_res.restored, v_res.moved, v_res.dropped), (1, 0, 0));
+    drop(v_spawn);
     assert!(v_second.is_owner_lost("X").await, "awaiting its owner");
     v_clock.advance(60 * 1000);
     v_second.reap().await;
@@ -319,7 +327,7 @@ fn stress_writer_child() {
     let Ok(v_file) = std::env::var(STRESS_ENV) else { return };
     let v_store = StateStore::new(v_file, None);
     let v_pad = "x".repeat(1024);
-    for n in 1.. {
+    for n in 1..=u64::MAX {
         let v_leases: Vec<Value> =
             (0..1000).map(|i| json!({ "account": "A", "unit": format!("u{}", i), "n": n, "pad": v_pad })).collect();
         v_store.save(&v_leases).unwrap();
@@ -335,6 +343,7 @@ fn a_crash_in_the_middle_of_writes_leaves_a_complete_readable_previous_state_fil
     let v_dir = tempfile::tempdir().unwrap();
     let v_file = v_dir.path().join("leases.json");
     for _ in 0..6 {
+        let v_spawn = SPAWN_LOCK.blocking_lock();
         let mut v_child = Command::new(std::env::current_exe().unwrap())
             .args(["--exact", "stress_writer_child", "--ignored", "--nocapture", "--test-threads=1"])
             .env(STRESS_ENV, &v_file)
@@ -342,6 +351,7 @@ fn a_crash_in_the_middle_of_writes_leaves_a_complete_readable_previous_state_fil
             .stderr(Stdio::null())
             .spawn()
             .unwrap();
+        drop(v_spawn);
         let v_out = Arc::new(Mutex::new(String::new()));
         let o = v_out.clone();
         let v_stdout = v_child.stdout.take().unwrap();
