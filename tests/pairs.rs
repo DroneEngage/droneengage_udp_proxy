@@ -537,3 +537,36 @@ async fn a_second_shutdown_keeps_the_saved_leases() {
     v_engine.shutdown().await;
     assert_eq!(droneengage_udp_proxy::state_store::StateStore::new(&v_file, None).load().len(), 1);
 }
+
+#[tokio::test]
+async fn a_restore_after_shutdown_restores_nothing() {
+    let v_dir = tempfile::tempdir().unwrap();
+    let v_file = v_dir.path().join("leases.json");
+    let fn_deps = || EngineDeps {
+        state_store: Some(droneengage_udp_proxy::state_store::StateStore::new(&v_file, None)),
+        ..Default::default()
+    };
+    let (v_first, _) = make_engine(json!({}), fn_deps());
+    v_first.open(OpenParams::new("A", "u1")).await;
+    v_first.shutdown().await;
+    assert_eq!(droneengage_udp_proxy::state_store::StateStore::new(&v_file, None).load().len(), 1);
+
+    // shutdown ran before restore: a restored pair would never be saved or closed
+    let (v_second, _) = make_engine(json!({}), fn_deps());
+    v_second.shutdown().await;
+    let v_res = v_second.restore().await;
+    assert_eq!((v_res.restored, v_res.moved, v_res.dropped), (0, 0, 0));
+    assert!(v_second.list(None).await.is_empty());
+}
+
+#[tokio::test]
+async fn an_open_racing_shutdown_leaves_no_pair() {
+    let (v_engine, _) = make_engine(json!({}), EngineDeps::default());
+    let v_open = tokio::spawn({
+        let v_engine = v_engine.clone();
+        async move { v_engine.open(OpenParams::new("A", "u1")).await }
+    });
+    v_engine.shutdown().await;
+    v_open.await.unwrap();
+    assert!(v_engine.list(None).await.is_empty(), "no pair may survive shutdown");
+}

@@ -685,6 +685,11 @@ impl RelayPairs {
             return json!({ "en": false, "error": "shutdown" });
         }
         let mut st = self.m.m_state.lock().await;
+        // shutdown may have emptied the table while this call waited on
+        // m_state; a pair created now would never be saved or closed
+        if self.is_shutdown() {
+            return json!({ "en": false, "error": "shutdown" });
+        }
         self.open_locked(&mut st, p_params).await
     }
 
@@ -883,6 +888,9 @@ impl RelayPairs {
             return;
         }
         let mut st = self.m.m_state.lock().await;
+        if self.is_shutdown() {
+            return;
+        }
         self.reap_locked(&mut st).await;
         if st.m_pairs.is_empty() {
             Self::stop_reaper(&mut st);
@@ -1221,6 +1229,10 @@ impl RelayPairs {
         };
         let v_leases = v_store.load();
         let mut st = self.m.m_state.lock().await;
+        if self.is_shutdown() {
+            // shutdown already emptied the table; restored pairs would leak
+            return v_result;
+        }
         st.m_restoring = true;
         for v_lease in &v_leases {
             if !v_lease.is_object() {
