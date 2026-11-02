@@ -523,3 +523,17 @@ async fn a_flush_pending_at_shutdown_does_not_wipe_the_state_file() {
     assert_eq!(v_leases.len(), 1, "the lease must still be there for the next start");
     assert!(!v_leases[0]["policy"]["gcs_pin"].is_null(), "the pin must have reached the file");
 }
+
+#[tokio::test]
+async fn a_second_shutdown_keeps_the_saved_leases() {
+    let v_dir = tempfile::tempdir().unwrap();
+    let v_file = v_dir.path().join("leases.json");
+    let (v_engine, _) = make_engine(
+        json!({}),
+        EngineDeps { state_store: Some(droneengage_udp_proxy::state_store::StateStore::new(&v_file, None)), ..Default::default() },
+    );
+    v_engine.open(OpenParams::new("A", "u1")).await;
+    v_engine.shutdown().await;
+    v_engine.shutdown().await;
+    assert_eq!(droneengage_udp_proxy::state_store::StateStore::new(&v_file, None).load().len(), 1);
+}

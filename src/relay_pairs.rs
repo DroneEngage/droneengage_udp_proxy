@@ -894,20 +894,24 @@ impl RelayPairs {
         self.m.m_state.lock().await.m_reaper.is_some()
     }
 
-    /// Closes every pair without emitting events or touching the state file
-    /// (the next start restores from it). Any data-path persist still pending
-    /// is flushed first, so a pin change reaches the file.
+    /// Closes every pair without emitting events (the next start restores
+    /// them from the state file). The leases are saved once forwarding has
+    /// stopped and before the table empties, so a pin learned up to the last
+    /// datagram reaches the file; a later shutdown has no pairs and saves
+    /// nothing, so it cannot overwrite them.
     pub async fn shutdown(&self) {
         self.m.m_shutdown.store(true, Ordering::SeqCst);
         self.m.m_persist_notify.notify_one();
-        self.flush_state().await;
         let mut st = self.m.m_state.lock().await;
         Self::stop_reaper(&mut st);
         let v_pairs: Vec<Arc<Pair>> = st.m_pairs.values().cloned().collect();
-        st.m_pairs.clear();
-        for v_pair in v_pairs {
-            Self::release_pair(&mut st, &v_pair).await;
+        for v_pair in &v_pairs {
+            Self::release_pair(&mut st, v_pair).await;
         }
+        if !v_pairs.is_empty() {
+            self.save_off_path(&st).await;
+        }
+        st.m_pairs.clear();
     }
 
     /// Test helper: closes one socket of a pair underneath the engine, as if
@@ -1180,15 +1184,24 @@ impl RelayPairs {
     }
 
     /// Collects all leases and writes the state file off the data path.
-    /// Used by the debounced flusher and by shutdown for pending changes.
-    /// m_state stays held through the write, like every other save: a later
-    /// control-path save cannot be overwritten by this older snapshot, and
-    /// two saves never share the store's temp file. Forwarding never takes
-    /// m_state, so the write does not block it.
+    /// Used by the debounced flusher. Once shutdown has started it does the
+    /// last save itself, and the table this flush would read may be empty.
     async fn flush_state(&self) {
-        let Some(v_store) = self.m.m_store.clone() else { return };
         let st = self.m.m_state.lock().await;
-        let v_leases = Self::leases(&st);
+        if self.is_shutdown() {
+            return;
+        }
+        self.save_off_path(&st).await;
+    }
+
+    /// Writes the leases on a blocking thread. The caller keeps m_state held
+    /// through the write, like every other save: a later control-path save
+    /// cannot be overwritten by this older snapshot, and two saves never
+    /// share the store's temp file. Forwarding never takes m_state, so the
+    /// write does not block it.
+    async fn save_off_path(&self, st: &State) {
+        let Some(v_store) = self.m.m_store.clone() else { return };
+        let v_leases = Self::leases(st);
         let v_log = self.m.m_log.clone();
         match tokio::task::spawn_blocking(move || v_store.save(&v_leases)).await {
             Ok(Ok(())) => {}
