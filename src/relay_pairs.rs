@@ -621,6 +621,10 @@ impl RelayPairs {
                     v_notify.notified().await;
                     let Some(v_engine) = v_weak.upgrade() else { return };
                     tokio::time::sleep(Duration::from_millis(PERSIST_FLUSH_MS)).await;
+                    // shutdown does the last flush itself and wakes this task to end it
+                    if v_engine.m_shutdown.load(Ordering::SeqCst) {
+                        return;
+                    }
                     if v_engine.m_persist_needed.swap(false, Ordering::SeqCst) {
                         RelayPairs { m: v_engine }.flush_state().await;
                     }
@@ -895,6 +899,7 @@ impl RelayPairs {
     /// is flushed first, so a pin change reaches the file.
     pub async fn shutdown(&self) {
         self.m.m_shutdown.store(true, Ordering::SeqCst);
+        self.m.m_persist_notify.notify_one();
         self.flush_state().await;
         let mut st = self.m.m_state.lock().await;
         Self::stop_reaper(&mut st);
@@ -1108,8 +1113,15 @@ impl RelayPairs {
             sh.m_ready = false;
             sh.close_sides()
         };
-        for v_side in &shared_lock(p_pair).m_sides {
-            st.m_used_ports.remove(&v_side.m_port);
+        {
+            let sh = shared_lock(p_pair);
+            for v_side in &sh.m_sides {
+                st.m_used_ports.remove(&v_side.m_port);
+            }
+            // the totals stats() reports must outlive the pair
+            for (k, v) in &sh.m_rejected {
+                add_rejected(&mut st.m_rejected, k, *v);
+            }
         }
         join_all(v_tasks).await;
     }
@@ -1169,12 +1181,14 @@ impl RelayPairs {
 
     /// Collects all leases and writes the state file off the data path.
     /// Used by the debounced flusher and by shutdown for pending changes.
+    /// m_state stays held through the write, like every other save: a later
+    /// control-path save cannot be overwritten by this older snapshot, and
+    /// two saves never share the store's temp file. Forwarding never takes
+    /// m_state, so the write does not block it.
     async fn flush_state(&self) {
         let Some(v_store) = self.m.m_store.clone() else { return };
-        let v_leases = {
-            let st = self.m.m_state.lock().await;
-            Self::leases(&st)
-        };
+        let st = self.m.m_state.lock().await;
+        let v_leases = Self::leases(&st);
         let v_log = self.m.m_log.clone();
         match tokio::task::spawn_blocking(move || v_store.save(&v_leases)).await {
             Ok(Ok(())) => {}

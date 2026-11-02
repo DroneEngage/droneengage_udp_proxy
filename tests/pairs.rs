@@ -491,3 +491,35 @@ async fn a_datagram_pin_change_reaches_the_state_file_off_the_data_path() {
     );
     v_engine.shutdown().await;
 }
+
+#[tokio::test]
+async fn rejected_counters_survive_closing_the_pair() {
+    let (v_engine, _) = make_engine(json!({}), EngineDeps::default());
+    let v_drone = Udp::local().await;
+    let v_r = v_engine.open(OpenParams::new("A", "u1")).await;
+    v_drone.send(port_of(&v_r, "socket1"), "nobody-listens").await;
+    assert!(wait_for(|| async { rejected(&v_engine, "no_peer").await == 1 }, 2000).await);
+    v_engine.close(&a("A"), &a("u1"), None).await;
+    assert_eq!(rejected(&v_engine, "no_peer").await, 1, "stats went backwards when the pair closed");
+    v_engine.shutdown().await;
+}
+
+#[tokio::test]
+async fn a_flush_pending_at_shutdown_does_not_wipe_the_state_file() {
+    let v_dir = tempfile::tempdir().unwrap();
+    let v_file = v_dir.path().join("leases.json");
+    let (v_engine, _) = make_engine(
+        json!({ "gcs_peer_policy": "tofu" }),
+        EngineDeps { state_store: Some(droneengage_udp_proxy::state_store::StateStore::new(&v_file, None)), ..Default::default() },
+    );
+    let v_r = v_engine.open(OpenParams::new("A", "u1")).await;
+    // the pin raises the debounced flush; shutdown runs before its delay ends
+    let v_gcs = Udp::local().await;
+    v_gcs.send(port_of(&v_r, "socket2"), "pin-me").await;
+    assert!(wait_for(|| async { !v_engine.list(None).await[0]["socket2"]["peer"].is_null() }, 2000).await);
+    v_engine.shutdown().await;
+    sleep_ms(150).await;
+    let v_leases = droneengage_udp_proxy::state_store::StateStore::new(&v_file, None).load();
+    assert_eq!(v_leases.len(), 1, "the lease must still be there for the next start");
+    assert!(!v_leases[0]["policy"]["gcs_pin"].is_null(), "the pin must have reached the file");
+}
