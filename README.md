@@ -251,6 +251,48 @@ At start-up on Linux the server reads `/proc/sys/net/core/rmem_max` and
 needs root. If that fails, it logs the exact `echo N > /proc/...` command and
 the `/etc/sysctl.conf` line to apply.
 
+Note that a request above the kernel max is **silently clamped**, not
+rejected: the common default `rmem_max = wmem_max = 212992` turns a 4 MB
+`udp_buffer_bytes` request into ~426 KB granted (Linux reports roughly 2x the
+capped value via `getsockopt`). Decide the buffer you actually need, then set
+the sysctl to at least that:
+
+```
+udp_buffer_bytes  ≈  datagram_size × peak_datagrams_per_second × stall_seconds
+```
+
+e.g. 300-byte MAVLink datagrams at 5000/s with 2 s of allowed stall asks for
+~3 MB, so raise `rmem_max`/`wmem_max` above that (the shipped default asks
+4 MB, which needs sysctl ≥ 4194304 to take full effect).
+
+### Sizing the rate limits
+
+`max_pps_per_socket` and `max_bps_per_socket` are inbound limits **per relay
+socket** in 1 s windows; excess datagrams are dropped and counted as
+`rejected.rate_limit`, visible in `stats` and per-pair `list` rows. `0`
+disables a limit. They are an abuse protection, not a throughput feature —
+set them above what a legitimate unit may produce, not at what you hope the
+fleet will do:
+
+- A unit's forward rate is `its message rate`; the shipped `2000` pps per
+  socket caps any drone above ~2000 messages/s (~600 KB/s at 300 B — far
+  below the shipped 4 MB/s `max_bps_per_socket`, so `pps` binds first at
+  MAVLink sizes). Measure your real units with `tests/bench` before choosing:
+  `cargo test --release --test bench -- --fleet accA:7,accB:3 --sweep`.
+- **Airgap / trusted networks:** limits can stay off (`0`) — the relay then
+  forwards at whatever the machine sustains (~64k+ datagrams/s per pair on
+  the GL-0090 review laptop; a 10-pair fleet delivers ~160k/s paced-clean and
+  ~368k/s unpaced in total).
+- **Public internet-facing:** keep a cap so one unit can't starve the rest —
+  the per-socket limit bounds each direction of each pair independently.
+  Choose `max_pps_per_socket` above your fastest legitimate drone and
+  `max_bps_per_socket` above `pps × largest datagram`, and prefer setting
+  them in a deployment's `server.config.local` so the shipped file keeps
+  safe, documented defaults for every installation.
+- Failed sends (a full socket send buffer, etc.) are **not** counted in `tx`;
+  they appear as `rejected.send_fail` in `stats` and `dropped.send_fail` in
+  list rows — watch those before blaming limits.
+
 ## Deployment
 
 ```bash

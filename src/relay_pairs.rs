@@ -71,7 +71,7 @@ pub const CLOSE_RECREATE_FAILED: &str = "recreate_failed";
 pub const CLOSE_ADMIN: &str = "admin_close";
 pub const CLOSE_OWNER_LOST: &str = "owner_lost";
 
-const REJECTED_COUNTERS: [&str; 10] = [
+const REJECTED_COUNTERS: [&str; 11] = [
     "rate_limit",
     "policy",
     "blocked",
@@ -82,6 +82,7 @@ const REJECTED_COUNTERS: [&str; 10] = [
     "unit_unpinned",
     "unit_bad_hello",
     "token_required",
+    "send_fail",
 ];
 
 // ----------------------------------------------------------------------
@@ -328,6 +329,8 @@ struct Side {
     m_rx: Counter,
     m_tx: Counter,
     m_dropped_rate_limit: u64,
+    /// send_to failed (e.g. a full send buffer): counted, never in m_tx
+    m_dropped_send_fail: u64,
     m_win_start: i64,
     m_win_pkts: u64,
     m_win_bytes: u64,
@@ -344,6 +347,7 @@ impl Side {
             m_rx: Counter::default(),
             m_tx: Counter::default(),
             m_dropped_rate_limit: 0,
+            m_dropped_send_fail: 0,
             m_win_start: 0,
             m_win_pkts: 0,
             m_win_bytes: 0,
@@ -1365,10 +1369,19 @@ impl RelayPairs {
                     match (sh.m_sides[v_other_idx].m_sock.is_some(), sh.m_peers[v_other_idx]) {
                         (true, Some(v_peer)) => {
                             let v_other = &mut sh.m_sides[v_other_idx];
-                            v_other.m_tx.pkts += 1;
-                            v_other.m_tx.bytes += p_buf.len() as u64;
-                            let _ = v_other.m_sock.as_ref().unwrap().try_send_to(p_buf, v_peer);
-                            None
+                            // tx counts only what the socket accepted; a
+                            // failed send is a send_fail drop, not a send
+                            match v_other.m_sock.as_ref().unwrap().try_send_to(p_buf, v_peer) {
+                                Ok(_) => {
+                                    v_other.m_tx.pkts += 1;
+                                    v_other.m_tx.bytes += p_buf.len() as u64;
+                                    None
+                                }
+                                Err(_) => {
+                                    v_other.m_dropped_send_fail += 1;
+                                    Some("send_fail".to_string())
+                                }
+                            }
                         }
                         _ => Some("no_peer".to_string()),
                     }
@@ -1424,7 +1437,7 @@ impl RelayPairs {
                 "peer": peer_json(&sh.m_peers[i]),
                 "rx": s.m_rx.to_json(),
                 "tx": s.m_tx.to_json(),
-                "dropped": { "rate_limit": s.m_dropped_rate_limit },
+                "dropped": { "rate_limit": s.m_dropped_rate_limit, "send_fail": s.m_dropped_send_fail },
             })
         };
         // describe() only reads the peers; it gets a scratch copy
@@ -1594,5 +1607,53 @@ async fn recv_loop(
                 }
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    /// A broadcast peer without SO_BROADCAST makes try_send_to fail
+    /// deterministically (EACCES) — a full/failing send must not count as tx.
+    #[tokio::test]
+    async fn a_failed_send_counts_send_fail_and_not_tx() {
+        let v_cfg = Config::from_value(
+            json!({
+                "udp_bind_ip": "127.0.0.1",
+                "public_host": "127.0.0.1",
+                "udp_port_range": [45000, 45010],
+                "allow_fixed_port": true,
+                "udp_buffer_bytes": 0,
+                "idle_timeout_s": 300,
+                "reaper_interval_s": 60,
+                "gcs_peer_policy": "open",
+                "max_pps_per_socket": 0,
+                "max_bps_per_socket": 0
+            }),
+            ".",
+        );
+        let v_engine = RelayPairs::new(&v_cfg, EngineDeps::default()).unwrap();
+        let v_r = v_engine.open(OpenParams::new("A", "u1")).await;
+        assert_eq!(v_r["en"], true);
+        let v_pair = {
+            let st = v_engine.m.m_state.lock().await;
+            st.m_pairs.values().next().unwrap().clone()
+        };
+        let v_gen = shared_lock(&v_pair).m_sides[0].m_gen;
+        shared_lock(&v_pair).m_peers[1] = Some("255.255.255.255:4000".parse().unwrap());
+        v_engine.on_datagram(&v_pair, 0, v_gen, b"x", "127.0.0.1:5000".parse().unwrap());
+        {
+            let sh = shared_lock(&v_pair);
+            assert_eq!(sh.m_sides[1].m_tx.pkts, 0, "a failed send must not count as tx");
+            assert_eq!(sh.m_sides[1].m_dropped_send_fail, 1);
+            assert!(sh.m_rejected.iter().any(|(k, v)| k == "send_fail" && *v == 1));
+        }
+        let v_stats = v_engine.stats().await;
+        assert_eq!(v_stats["rejected"]["send_fail"], 1);
+        let v_row = &v_engine.list(None).await[0];
+        assert_eq!(v_row["socket2"]["dropped"]["send_fail"], 1);
+        v_engine.shutdown().await;
     }
 }
