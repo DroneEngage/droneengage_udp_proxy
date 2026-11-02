@@ -8,7 +8,9 @@ with blocking sender and receiver threads and reports delivered rate,
 loss and client CPU.
 
 It is a manual tool, not a test: a bare `cargo test` runs the target with
-no arguments, which prints usage and exits green.
+no arguments, which prints usage and exits green. `cargo test <filter>` and
+`cargo test -- --nocapture` also pass through it untouched: a bare first word
+or a libtest flag means cargo is running the suite, not the bench.
 
 ## Running
 

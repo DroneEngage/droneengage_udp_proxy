@@ -584,8 +584,34 @@ fn run_one(
 // main
 // ----------------------------------------------------------------------
 
+/// `cargo test <filter>` and `cargo test -- --nocapture` hand their arguments
+/// to every test target, this one included. The bench's own command line
+/// always starts with an option, so a bare first word or a libtest flag means
+/// cargo is running the suite: nothing to do here, and it must not fail.
+fn is_libtest_call(p_argv: &[String]) -> bool {
+    const C_LIBTEST_FLAGS: [&str; 10] = [
+        "--nocapture",
+        "--no-capture",
+        "--show-output",
+        "--ignored",
+        "--include-ignored",
+        "--exact",
+        "--list",
+        "--quiet",
+        "-q",
+        "--skip",
+    ];
+    p_argv.first().is_some_and(|a| !a.starts_with('-'))
+        || p_argv.iter().any(|a| {
+            C_LIBTEST_FLAGS.contains(&a.as_str()) || a.starts_with("--test-threads") || a.starts_with("--format")
+        })
+}
+
 fn main() {
     let v_argv: Vec<String> = std::env::args().skip(1).collect();
+    if is_libtest_call(&v_argv) {
+        return;
+    }
     if v_argv.is_empty() || v_argv.iter().any(|a| a == "--help" || a == "-h") {
         println!("{}", usage());
         return;
