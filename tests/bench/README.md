@@ -12,6 +12,10 @@ no arguments, which prints usage and exits green. `cargo test <filter>` and
 `cargo test -- --nocapture` also pass through it untouched: a bare first word
 or a libtest flag means cargo is running the suite, not the bench.
 
+The trigger is the first word: anything without a leading `-` is read as a
+`cargo test <filter>`. A mistyped bench command therefore does nothing and
+still exits green — every bench option starts with `--`.
+
 ## Running
 
     cargo build --release

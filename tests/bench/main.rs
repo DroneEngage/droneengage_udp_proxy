@@ -603,7 +603,11 @@ fn is_libtest_call(p_argv: &[String]) -> bool {
     ];
     p_argv.first().is_some_and(|a| !a.starts_with('-'))
         || p_argv.iter().any(|a| {
-            C_LIBTEST_FLAGS.contains(&a.as_str()) || a.starts_with("--test-threads") || a.starts_with("--format")
+            C_LIBTEST_FLAGS.contains(&a.as_str())
+                || a.starts_with("--test-threads")
+                || a.starts_with("--format")
+                || a == "--color"
+                || a.starts_with("--color=")
         })
 }
 
