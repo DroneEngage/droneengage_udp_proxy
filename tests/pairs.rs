@@ -414,3 +414,80 @@ fn invalid_port_range_is_refused() {
     let e = RelayPairs::new(&v_cfg, EngineDeps::default()).err().unwrap();
     assert!(e.contains("invalid udp_port_range"), "{}", e);
 }
+
+#[tokio::test]
+async fn datagrams_racing_recreate_never_forward_through_a_stale_peer() {
+    let (v_engine, _) = make_engine(json!({ "gcs_peer_policy": "tofu" }), EngineDeps::default());
+    let v_drone = Udp::local().await;
+    let v_gcs = Udp::local().await;
+    let v_r = v_engine.open(OpenParams::new("A", "u1")).await;
+    let (v_s1, v_s2) = (port_of(&v_r, "socket1"), port_of(&v_r, "socket2"));
+    v_gcs.send(v_s2, "pin-me").await;
+    v_drone.send(v_s1, "up").await;
+    assert!(v_gcs.got("up", 2000).await);
+
+    // recreate forgets the forwarding peers (but keeps the ports and the
+    // policy's tofu pin): a drone datagram that arrives right after has no
+    // GCS peer to go to — it must not reach the old gcs socket
+    let v_rec = v_engine.recreate(&a("A"), &a("u1")).await;
+    assert_eq!(v_rec, json!({ "en": true, "ready": true }));
+    assert_eq!(v_engine.list(None).await[0]["socket1"]["port"], v_s1);
+    v_drone.send(v_s1, "post-recreate").await;
+    assert!(wait_for(|| async { rejected(&v_engine, "no_peer").await >= 1 }, 2000).await);
+    sleep_ms(50).await;
+    assert!(!v_gcs.has("post-recreate"), "forwarded through a stale peer");
+
+    // the pinned source still owns the pin (unchanged security behaviour):
+    // its datagram re-learns the peer and reaches the drone, while another
+    // source is gcs_unpinned
+    v_gcs.send(v_s2, "gcs-again").await;
+    assert!(v_drone.got("gcs-again", 2000).await);
+    let v_gcs2 = Udp::local().await;
+    v_gcs2.send(v_s2, "not-the-pin").await;
+    assert!(wait_for(|| async { rejected(&v_engine, "gcs_unpinned").await >= 1 }, 2000).await);
+    assert!(!v_drone.has("not-the-pin"), "unpinned source forwarded to the drone");
+    v_engine.shutdown().await;
+}
+
+#[tokio::test]
+async fn datagrams_after_close_are_never_forwarded() {
+    let (v_engine, _) = make_engine(json!({}), EngineDeps::default());
+    let v_drone = Udp::local().await;
+    let v_gcs = Udp::local().await;
+    let v_r = v_engine.open(OpenParams::new("A", "u1")).await;
+    let (v_s1, _) = (port_of(&v_r, "socket1"), port_of(&v_r, "socket2"));
+    learn_peers(&v_engine, &v_r, &v_drone, &v_gcs).await;
+    v_engine.close(&a("A"), &a("u1"), None).await;
+    v_drone.send(v_s1, "post-close").await;
+    sleep_ms(100).await;
+    assert!(!v_gcs.has("post-close"));
+    v_engine.shutdown().await;
+}
+
+#[tokio::test]
+async fn a_datagram_pin_change_reaches_the_state_file_off_the_data_path() {
+    let v_dir = tempfile::tempdir().unwrap();
+    let v_file = v_dir.path().join("leases.json");
+    let (v_engine, _) = make_engine(
+        json!({ "gcs_peer_policy": "tofu" }),
+        EngineDeps { state_store: Some(droneengage_udp_proxy::state_store::StateStore::new(&v_file, None)), ..Default::default() },
+    );
+    let v_r = v_engine.open(OpenParams::new("A", "u1")).await;
+    // a socket2 datagram makes the TOFU pin — a change made on the data path
+    let v_gcs = Udp::local().await;
+    v_gcs.send(port_of(&v_r, "socket2"), "pin-me").await;
+    assert!(
+        wait_for(
+            || async {
+                droneengage_udp_proxy::state_store::StateStore::new(&v_file, None)
+                    .load()
+                    .iter()
+                    .any(|l| !l["policy"]["gcs_pin"].is_null())
+            },
+            3000,
+        )
+        .await,
+        "pin flushed to the state file"
+    );
+    v_engine.shutdown().await;
+}
