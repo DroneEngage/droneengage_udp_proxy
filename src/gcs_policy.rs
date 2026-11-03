@@ -49,6 +49,9 @@ pub const DROP_UNPINNED: &str = "gcs_unpinned";
 /// for gcs_idle_release_s
 pub const SWITCH_SAME_IP: &str = "same_ip";
 pub const SWITCH_IDLE: &str = "idle";
+/// gcs_switched reasons for the operator commands (GL-0107)
+pub const SWITCH_APPROVED: &str = "approved";
+pub const SWITCH_KICKED: &str = "kicked";
 /// drop reason for sources rejected by peer_reject or a timed-out attempt
 pub const DROP_REJECTED: &str = "gcs_rejected";
 /// at most one gcs_attempt push per this many ms per pair
@@ -74,6 +77,9 @@ struct GcsAttempt {
     since_ms: i64,
     others: u64,
     seen: HashSet<SocketAddr>,
+    /// its gcs_attempt push went out; a rate-limited one retries on each
+    /// datagram from its own source
+    pushed: bool,
 }
 pub const DROP_UNIT_UNPINNED: &str = "unit_unpinned";
 pub const DROP_UNIT_BAD_HELLO: &str = "unit_bad_hello";
@@ -269,13 +275,7 @@ impl GcsPolicy {
         match &mut self.m_gcs_attempt {
             None => {
                 self.m_gcs_attempt =
-                    Some(GcsAttempt { src: p_from, since_ms: v_now, others: 0, seen: HashSet::new() });
-                if self.m_gcs_last_attempt_push_ms == 0
-                    || v_now - self.m_gcs_last_attempt_push_ms >= ATTEMPT_PUSH_MIN_MS
-                {
-                    self.m_gcs_last_attempt_push_ms = v_now;
-                    p_ctx.notify_gcs_attempt(0);
-                }
+                    Some(GcsAttempt { src: p_from, since_ms: v_now, others: 0, seen: HashSet::new(), pushed: false });
             }
             Some(v_att) if v_att.src != p_from => {
                 if v_att.seen.len() < ATTEMPT_SEEN_MAX && v_att.seen.insert(p_from) {
@@ -283,6 +283,21 @@ impl GcsPolicy {
                 }
             }
             Some(_) => {}
+        }
+        // one push per waiting attempt, rate-limited; a suppressed one
+        // retries on each datagram from its own source
+        let v_push = match &self.m_gcs_attempt {
+            Some(v_att) if !v_att.pushed && v_att.src == p_from
+                && (self.m_gcs_last_attempt_push_ms == 0
+                    || v_now - self.m_gcs_last_attempt_push_ms >= ATTEMPT_PUSH_MIN_MS) => Some(v_att.others),
+            _ => None,
+        };
+        if let Some(v_others) = v_push {
+            self.m_gcs_last_attempt_push_ms = v_now;
+            if let Some(v_att) = &mut self.m_gcs_attempt {
+                v_att.pushed = true;
+            }
+            p_ctx.notify_gcs_attempt(v_others);
         }
         Verdict::drop(DROP_UNPINNED)
     }
@@ -318,6 +333,11 @@ impl PairPolicy for GcsPolicy {
                 Verdict::Forward
             }
             POLICY_TOFU => {
+                // a rejected IP drops under gcs_rejected no matter the
+                // pin state - a new port cannot escape it
+                if self.m_gcs_rejects.iter().any(|(ip, until)| *ip == p_from.ip() && *until > p_ctx.now_ms()) {
+                    return Verdict::drop(DROP_REJECTED);
+                }
                 match self.m_pin {
                     None => {
                         self.m_pin = Some(p_from);
@@ -398,6 +418,36 @@ impl PairPolicy for GcsPolicy {
             }
             _ => false,
         }
+    }
+
+    /// peer_switch: move the lock to the waiting request's address, in one
+    /// step — set the pin and socket2's peer to it and clear the request.
+    /// A stale approval names a different address and is refused.
+    fn approve(&mut self, p_addr: SocketAddr, p_ctx: &mut PolicyCtx) -> bool {
+        if self.m_gcs_attempt.as_ref().map(|a| a.src) != Some(p_addr) {
+            return false;
+        }
+        self.m_gcs_attempt = None;
+        self.m_pin = Some(p_addr);
+        self.m_gcs_last_heard_ms = p_ctx.now_ms();
+        p_ctx.set_peer(SIDE_GCS, Some(p_addr));
+        p_ctx.notify_change();
+        p_ctx.notify_gcs_switch(SWITCH_APPROVED);
+        true
+    }
+
+    /// peer_kick: reject the pinned GCS's IP until p_until_ms and free
+    /// the lock, so the next other source can take it. @returns the
+    /// kicked address, or None when there is no pin.
+    fn kick(&mut self, p_until_ms: i64, p_ctx: &mut PolicyCtx) -> Option<SocketAddr> {
+        let v_old = self.m_pin?;
+        self.reject_ip(v_old.ip(), p_until_ms, p_ctx.now_ms());
+        self.m_pin = None;
+        self.m_gcs_attempt = None;
+        p_ctx.set_peer(SIDE_GCS, None);
+        p_ctx.notify_change();
+        p_ctx.notify_gcs_switch(SWITCH_KICKED);
+        Some(v_old)
     }
 
     /// peer_reject: reject an IP until p_until_ms. A waiting attempt from

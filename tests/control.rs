@@ -996,3 +996,69 @@ async fn peer_reject_is_owner_only_rejects_by_ip_and_pushes_gcs_attempt() {
     v_y.close().await;
     v_env.stop().await;
 }
+
+/// GL-0107: peer_switch/peer_kick are owner ops; the approval moves the
+/// lock to the waiting request and pushes gcs_switched 'approved', the
+/// kick frees it and pushes 'kicked'.
+#[tokio::test]
+async fn peer_switch_and_peer_kick_are_owner_only_and_push_gcs_switched() {
+    let v_env = Env::setup("tofu", json!({})).await;
+    let v_y = connect_authed(v_env.relay.port, ClientOpts::id("Y")).await;
+
+    for v_mt in ["peer_switch", "peer_kick"] {
+        let v_denied = v_y
+            .request(v_mt, json!({ "account": "A", "unit": "u1", "ip": "127.0.0.2", "port": 1 }))
+            .await
+            .unwrap();
+        assert_eq!(v_denied["success"], false);
+        assert_eq!(v_denied["error"], "not_owner");
+    }
+    assert_eq!(
+        v_env.x.request("peer_switch", json!({ "account": "A", "unit": "u1" })).await.unwrap()["error"],
+        "bad_request"
+    );
+
+    // pin a GCS, then a stranger knocks -> its attempt can be approved
+    let v_gcs = Udp::bind("127.0.0.1").await;
+    v_gcs.send(port_of(&v_env.ms, "socket2"), "hello").await;
+    assert!(wait_for(|| async { v_env.row().await["pinned"]["gcs"]["port"] == v_gcs.port() }, 2000).await);
+    let v_stranger = Udp::bind("127.0.0.2").await;
+    v_stranger.send(port_of(&v_env.ms, "socket2"), "knock").await;
+    assert!(wait_for(|| async { v_env.x.pushes().iter().any(|m| m["mt"] == "gcs_attempt") }, 2000).await);
+
+    let v_rep = v_env.x
+        .request("peer_switch", json!({ "account": "A", "unit": "u1", "ip": "127.0.0.2", "port": v_stranger.port() }))
+        .await
+        .unwrap();
+    assert_eq!(v_rep["ms"], json!({ "applied": true }));
+    assert!(
+        wait_for(|| async {
+            v_env.x.pushes().iter().any(|m| m["mt"] == "gcs_switched" && m["ms"]["reason"] == "approved")
+        }, 2000)
+        .await,
+        "gcs_switched approved pushed"
+    );
+    // the request was answered - approving it again is refused
+    let v_again = v_env.x
+        .request("peer_switch", json!({ "account": "A", "unit": "u1", "ip": "127.0.0.2", "port": v_stranger.port() }))
+        .await
+        .unwrap();
+    assert_eq!(v_again["ms"], json!({ "applied": false }));
+
+    let v_kick = v_env.x.request("peer_kick", json!({ "account": "A", "unit": "u1", "secs": 60 })).await.unwrap();
+    assert_eq!(v_kick["ms"], json!({ "applied": true }));
+    assert!(
+        wait_for(|| async {
+            v_env.x.pushes().iter().any(|m| m["mt"] == "gcs_switched" && m["ms"]["reason"] == "kicked"
+                && m["ms"]["from_ip"] == "127.0.0.2")
+        }, 2000)
+        .await,
+        "gcs_switched kicked pushed"
+    );
+    assert!(v_env.row().await["pinned"]["gcs"].get("ip").is_none(), "lock freed");
+    // kicking a freed lock reports applied:false; a missing pair is not_found
+    assert_eq!(v_env.x.request("peer_kick", json!({ "account": "A", "unit": "u1" })).await.unwrap()["ms"], json!({ "applied": false }));
+    assert_eq!(v_env.x.request("peer_kick", json!({ "account": "A", "unit": "nope" })).await.unwrap()["error"], "not_found");
+    v_y.close().await;
+    v_env.stop().await;
+}

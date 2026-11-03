@@ -61,6 +61,8 @@ const MT_PEER_ALLOW: &str = "peer_allow";
 const MT_PEER_RESET: &str = "peer_reset";
 const MT_PEER_CHANGE_PORT: &str = "peer_change_port";
 const MT_PEER_REJECT: &str = "peer_reject";
+const MT_PEER_SWITCH: &str = "peer_switch";
+const MT_PEER_KICK: &str = "peer_kick";
 
 const ERR_NOT_OWNER: &str = "not_owner";
 const ERR_NOT_FOUND: &str = "not_found";
@@ -404,7 +406,7 @@ impl Ctl {
         let fn_names = || is_name(v_ms.get("account")) && is_name(v_ms.get("unit"));
         match p_msg.get("mt").and_then(Value::as_str).unwrap_or("") {
             MT_OPEN => self.open(p_server_id, &v_ms).await,
-            v_mt @ (MT_CLOSE | MT_UNIT_OFFLINE | MT_UNIT_ONLINE | MT_PEER_ALLOW | MT_PEER_RESET | MT_PEER_CHANGE_PORT | MT_PEER_REJECT) => {
+            v_mt @ (MT_CLOSE | MT_UNIT_OFFLINE | MT_UNIT_ONLINE | MT_PEER_ALLOW | MT_PEER_RESET | MT_PEER_CHANGE_PORT | MT_PEER_REJECT | MT_PEER_SWITCH | MT_PEER_KICK) => {
                 self.owner_op(p_server_id, &v_ms, v_mt).await
             }
             MT_SYNC => self.sync(p_server_id, &v_ms).await,
@@ -506,6 +508,11 @@ impl Ctl {
                 Some(v_ip) => (self.m_pairs.peer_reject(v_account, v_unit, v_ip, p_ms.get("secs")).await, None),
                 _ => (json!({}), Some(ERR_BAD_REQUEST)),
             },
+            MT_PEER_SWITCH => match p_ms.get("ip").and_then(Value::as_str) {
+                Some(v_ip) => (self.m_pairs.peer_switch(v_account, v_unit, v_ip, p_ms.get("port")).await, None),
+                _ => (json!({}), Some(ERR_BAD_REQUEST)),
+            },
+            MT_PEER_KICK => (self.m_pairs.peer_kick(v_account, v_unit, p_ms.get("secs")).await, None),
             MT_UNIT_OFFLINE => {
                 self.m_pairs.mark_offline(v_account, v_unit).await;
                 (json!({ "applied": true }), None)

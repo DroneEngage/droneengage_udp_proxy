@@ -67,6 +67,8 @@ pairs.mark_offline(&account, &unit).await;  pairs.mark_online(&account, &unit).a
 pairs.recreate(&account, &unit).await;          // same ports, keeps the block
 pairs.peer_change_port(&account, &unit).await;  // new random socket2 port, emits Changed
 pairs.peer_reject(&account, &unit, "10.1.2.3", None).await;  // ban a GCS IP (secs caps via config)
+pairs.peer_switch(&account, &unit, "10.1.2.3", Some(&json!(5050))).await;  // approve a waiting attempt
+pairs.peer_kick(&account, &unit, None).await;               // reject the pinned GCS's IP, free the lock
 pairs.list(None).await;  pairs.stats().await;  pairs.shutdown().await;
 pairs.on(|ev| match ev {
     PairEvent::Closed { reason, .. } => {}      // idle | recreate_failed | admin_close | owner_lost
@@ -121,7 +123,14 @@ three seconds per pair. If nobody answers, the request expires after
 IP — a new port cannot escape — drop under `gcs_rejected`, and raise no
 new attempt until they expire. `peer_reject {account, unit, ip, secs}`
 bans an IP outright (`secs` optional, default `gcs_reject_default_s`,
-capped at `gcs_reject_max_s`). The reject list holds at most
+capped at `gcs_reject_max_s`). `peer_switch {account, unit, ip, port}`
+*approves* the waiting request: pin and socket2 peer move to that
+address in one step, so no third source can take the lock in between;
+it only applies to the exact waiting address, so a stale approval is
+refused and changes nothing. `peer_kick {account, unit, secs?}` drops
+the current GCS — it rejects its IP and frees the lock, so the next
+*other* source can take it. Both push `gcs_switched` with reason
+`approved` or `kicked`. The reject list holds at most
 `gcs_max_rejects` entries per pair (the oldest is evicted) and is never
 saved to the state file. A pin landing or a `peer_reset` clears a
 waiting attempt; `list` rows show the waiting `attempt` and the live
@@ -221,6 +230,8 @@ closes the connection with code 1008.
 | `peer_reset` | `account, unit, side: 'gcs'\|'unit'` | `{applied}`; `gcs` clears the TOFU pin so the next source pins, `unit` clears the hello pin | owner only |
 | `peer_change_port` | `account, unit` | `{applied}` (`no_ports` when the range is full); rebinds socket2 on a new random free port inside `udp_port_range` and clears its lock, so a stray source that keeps sending to the old port is shaken off — the next source on the new port pins (allowlist: the next allowed source). socket1 stays put, so the drone needs no new address. A `changed` push follows, carrying the new port | owner only |
 | `peer_reject` | `account, unit, ip, secs?` | `{applied}`; rejects the IP for `secs` (default `gcs_reject_default_s`, capped at `gcs_reject_max_s`) — the source drops under `gcs_rejected`, matched by IP so a new port cannot escape | owner only |
+| `peer_switch` | `account, unit, ip, port` | `{applied}`; approves the waiting `gcs_attempt` — pin and socket2 peer move to that address in one step. Only the exact waiting address applies, so a stale approval is refused | owner only |
+| `peer_kick` | `account, unit, secs?` | `{applied}` (`false` with no pin); rejects the current GCS's IP for `secs` (default `gcs_reject_default_s`, capped at `gcs_reject_max_s`) and frees the lock | owner only |
 | `block` | `account, unit, blocked` | `{applied}` | any peer |
 | `list` | `account?` | `{relay_id, pairs[]}` | any peer |
 | `stats` | — | `{relay_id, pairs, ports_free, rejected{...}}` | any peer |
@@ -229,7 +240,7 @@ closes the connection with code 1008.
 |---|---|
 | `closed` | `{account, unit, owner, reason}`, where `reason` is `idle`, `recreate_failed`, `admin_close` or `owner_lost` |
 | `changed` | `{account, unit, owner, socket1, socket2}`, for when a pair's ports change (a moved lease at restore, `peer_change_port`) |
-| `gcs_switched` | `{account, unit, owner, from_ip, from_port, reason}` — the tofu pin moved by itself to `from_ip:from_port`; `reason` is `same_ip` or `idle` |
+| `gcs_switched` | `{account, unit, owner, from_ip, from_port, reason}` — the tofu pin moved; `reason` is `same_ip` or `idle` (moved by itself to `from_ip:from_port`), `approved` (moved by `peer_switch`) or `kicked` (`peer_kick` freed it — `from_ip:from_port` is the kicked GCS) |
 | `gcs_attempt` | `{account, unit, owner, from_ip, from_port, others}` — a new source knocked on a locked tofu pair and is waiting; `others` counts the distinct other sources seen meanwhile |
 
 Pushes go to every authenticated peer and carry `owner`. Each comm server

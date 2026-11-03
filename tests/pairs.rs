@@ -1057,3 +1057,162 @@ async fn peer_reject_holds_a_source_across_ports_and_the_list_stays_capped() {
     assert_eq!(v_engine.peer_reject(&a("A"), &a("u1"), "not-an-ip", Some(&json!(60))).await["applied"], false);
     v_engine.shutdown().await;
 }
+
+// ----------------------------------------------------------------------
+
+/// peer_switch approves the waiting request: the lock moves to it in one
+/// step, telemetry follows at once, and the replaced GCS becomes an
+/// ordinary stranger that raises its own attempt - approving that moves
+/// the lock back (GL-0107).
+#[tokio::test]
+async fn peer_switch_moves_the_lock_to_the_waiting_attempt_and_back() {
+    let v_clock = FakeClock::new();
+    let (v_engine, _) = make_engine(
+        json!({ "gcs_peer_policy": "tofu" }),
+        EngineDeps { now: Some(v_clock.clock()), ..Default::default() },
+    );
+    let v_events = record(&v_engine);
+    let v_r = v_engine.open(OpenParams::new("A", "u1").owner("S1")).await;
+    let v_s2 = port_of(&v_r, "socket2");
+    let v_drone = Udp::bind("127.0.0.1").await;
+    let v_gcs1 = Udp::bind("127.0.0.1").await;
+    learn_peers(&v_engine, &v_r, &v_drone, &v_gcs1).await;
+
+    let v_stranger = Udp::bind("127.0.0.2").await;
+    v_stranger.send(v_s2, "knock").await;
+    assert!(wait_for(|| async { attempt_json(&v_events).len() == 1 }, 2000).await);
+
+    // a stale/wrong approval is refused and changes nothing
+    assert_eq!(v_engine.peer_switch(&a("A"), &a("u1"), "127.0.0.2", Some(&json!(1))).await["applied"], false);
+    assert_eq!(row(&v_engine, "u1").await["pinned"]["gcs"]["port"], v_gcs1.port() as i64);
+
+    // approve the waiting request: pin and socket2 peer move at once
+    let v_rep = v_engine.peer_switch(&a("A"), &a("u1"), "127.0.0.2", Some(&json!(v_stranger.port()))).await;
+    assert_eq!(v_rep["applied"], true);
+    let v_row = row(&v_engine, "u1").await;
+    assert_eq!(v_row["pinned"]["gcs"]["ip"], "127.0.0.2");
+    assert_eq!(v_row["pinned"]["gcs"]["port"], v_stranger.port() as i64);
+    assert!(v_row["pinned"]["gcs"].get("attempt").is_none(), "waiting request cleared");
+    assert_eq!(v_row["socket2"]["peer"]["port"], v_stranger.port() as i64);
+    let v_sw = switched_json(&v_events);
+    assert_eq!(v_sw.len(), 1);
+    assert_eq!(v_sw[0]["reason"], "approved");
+    assert_eq!(v_sw[0]["from_ip"], "127.0.0.2");
+
+    // telemetry now goes to the new pin only; the old GCS is a stranger
+    v_drone.send(port_of(&v_r, "socket1"), "tlm-1").await;
+    assert!(v_stranger.got("tlm-1", 2000).await);
+    assert!(!v_gcs1.got("tlm-1", 300).await);
+    v_gcs1.send(v_s2, "me-again").await;
+    assert!(!v_drone.got("me-again", 300).await, "old gcs dropped");
+
+    // the old GCS's knocking raises its own attempt; its push was
+    // rate-limited at creation and retries on its next datagram
+    v_clock.advance(4_000);          // past the 3s push rate limit
+    v_gcs1.send(v_s2, "me-again-2").await;
+    assert!(wait_for(|| async { attempt_json(&v_events).len() == 2 }, 2000).await, "old gcs raised its attempt");
+    assert!(
+        wait_for(|| async { row(&v_engine, "u1").await["pinned"]["gcs"]["attempt"]["ip"] == "127.0.0.1" }, 2000).await
+    );
+    let v_rep = v_engine.peer_switch(&a("A"), &a("u1"), "127.0.0.1", Some(&json!(v_gcs1.port()))).await;
+    assert_eq!(v_rep["applied"], true);
+    v_drone.send(port_of(&v_r, "socket1"), "tlm-2").await;
+    assert!(v_gcs1.got("tlm-2", 2000).await);
+    assert_eq!(switched_json(&v_events).len(), 2);
+    v_engine.shutdown().await;
+}
+
+/// A third source can never take the lock during peer_switch: only the
+/// recorded waiting address applies, anything else is refused.
+#[tokio::test]
+async fn peer_switch_refuses_anything_but_the_waiting_request() {
+    let v_clock = FakeClock::new();
+    let (v_engine, _) = make_engine(
+        json!({ "gcs_peer_policy": "tofu" }),
+        EngineDeps { now: Some(v_clock.clock()), ..Default::default() },
+    );
+    let v_r = v_engine.open(OpenParams::new("A", "u1").owner("S1")).await;
+    let v_s2 = port_of(&v_r, "socket2");
+    let v_events = record(&v_engine);
+    let v_gcs = Udp::bind("127.0.0.1").await;
+    v_gcs.send(v_s2, "pin").await;
+    assert!(wait_for(|| async { row(&v_engine, "u1").await["pinned"]["gcs"]["port"] == v_gcs.port() }, 2000).await);
+
+    let v_stranger = Udp::bind("127.0.0.2").await;
+    v_stranger.send(v_s2, "knock").await;
+    let v_third = Udp::bind("127.0.0.3").await;
+    v_third.send(v_s2, "knock").await;
+    assert!(wait_for(|| async { attempt_json(&v_events).len() == 1 }, 2000).await);
+
+    // the third source is only an "other" - approving it is refused
+    assert_eq!(v_engine.peer_switch(&a("A"), &a("u1"), "127.0.0.3", Some(&json!(v_third.port()))).await["applied"], false);
+    // the right IP with the wrong port is refused too
+    assert_eq!(v_engine.peer_switch(&a("A"), &a("u1"), "127.0.0.2", Some(&json!(v_third.port()))).await["applied"], false);
+    let v_row = row(&v_engine, "u1").await;
+    assert_eq!(v_row["pinned"]["gcs"]["port"], v_gcs.port() as i64, "lock unchanged");
+    assert_eq!(v_row["pinned"]["gcs"]["attempt"]["ip"], "127.0.0.2", "request still waiting");
+    assert_eq!(v_row["pinned"]["gcs"]["attempt"]["others"], json!(1), "third source counted");
+
+    // no waiting request at all -> refused as well
+    let v_r2 = v_engine.open(OpenParams::new("A", "u2").owner("S1")).await;
+    let v_gcs2 = Udp::bind("127.0.0.1").await;
+    v_gcs2.send(port_of(&v_r2, "socket2"), "pin").await;
+    sleep_ms(100).await;
+    assert_eq!(v_engine.peer_switch(&a("A"), &a("u2"), "127.0.0.2", Some(&json!(v_stranger.port()))).await["applied"], false);
+    // bad addresses
+    assert_eq!(v_engine.peer_switch(&a("A"), &a("u1"), "bogus", Some(&json!(1))).await["applied"], false);
+    assert_eq!(v_engine.peer_switch(&a("A"), &a("nope"), "127.0.0.2", Some(&json!(1))).await["applied"], false);
+    v_engine.shutdown().await;
+}
+
+/// peer_kick rejects the current GCS's IP and frees the lock: the next
+/// other source takes it, and the kicked IP drops under gcs_rejected
+/// until its reject expires (GL-0107).
+#[tokio::test]
+async fn peer_kick_rejects_the_current_gcs_and_frees_the_lock_for_the_next_source() {
+    let v_clock = FakeClock::new();
+    let (v_engine, _) = make_engine(
+        json!({ "gcs_peer_policy": "tofu", "gcs_reject_default_s": 10 }),
+        EngineDeps { now: Some(v_clock.clock()), ..Default::default() },
+    );
+    let v_events = record(&v_engine);
+    let v_r = v_engine.open(OpenParams::new("A", "u1").owner("S1")).await;
+    let v_s2 = port_of(&v_r, "socket2");
+    let v_drone = Udp::bind("127.0.0.1").await;
+    let v_gcs = Udp::bind("127.0.0.1").await;
+    learn_peers(&v_engine, &v_r, &v_drone, &v_gcs).await;
+
+    let v_rep = v_engine.peer_kick(&a("A"), &a("u1"), Some(&json!(60))).await;
+    assert_eq!(v_rep["applied"], true);
+    let v_sw = switched_json(&v_events);
+    assert_eq!(v_sw.len(), 1);
+    assert_eq!(v_sw[0]["reason"], "kicked");
+    assert_eq!(v_sw[0]["from_ip"], "127.0.0.1");
+    assert_eq!(v_sw[0]["from_port"], v_gcs.port() as i64);
+    let v_row = row(&v_engine, "u1").await;
+    assert!(v_row["pinned"]["gcs"].get("ip").is_none(), "lock freed");
+    assert_eq!(v_row["socket2"]["peer"], Value::Null, "peer cleared");
+
+    // the kicked IP drops as gcs_rejected - a new port cannot escape
+    let v_kicked = Udp::bind("127.0.0.1").await;
+    v_gcs.send(v_s2, "knock").await;
+    v_kicked.send(v_s2, "knock").await;
+    sleep_ms(300).await;
+    assert_eq!(attempt_json(&v_events).len(), 0, "rejected sources raise no attempt");
+    let v_stats = v_engine.stats().await;
+    assert!(v_stats["rejected"]["gcs_rejected"].as_i64().unwrap_or(0) >= 2);
+
+    // the next other source takes the freed lock
+    let v_stranger = Udp::bind("127.0.0.2").await;
+    v_stranger.send(v_s2, "hello-new").await;
+    assert!(wait_for(|| async { row(&v_engine, "u1").await["pinned"]["gcs"]["ip"] == "127.0.0.2" }, 2000).await);
+    assert!(v_drone.got("hello-new", 2000).await);
+    v_drone.send(port_of(&v_r, "socket1"), "tlm").await;
+    assert!(v_stranger.got("tlm", 2000).await);
+
+    // kick with no waiting pin reports applied:false; a pair that is not
+    // kicked keeps its lock
+    let v_rep = v_engine.peer_kick(&a("A"), &a("nope"), Some(&json!(60))).await;
+    assert_eq!(v_rep["applied"], false);
+    v_engine.shutdown().await;
+}

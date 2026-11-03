@@ -203,6 +203,16 @@ pub trait PairPolicy: Send {
     fn reject(&mut self, _p_ip: std::net::IpAddr, _p_until_ms: i64, _p_ctx: &mut PolicyCtx) -> bool {
         false
     }
+    /// peer_switch {account, unit, ip, port}: move the GCS lock to
+    /// p_addr in one step — only the waiting request's address applies
+    fn approve(&mut self, _p_addr: SocketAddr, _p_ctx: &mut PolicyCtx) -> bool {
+        false
+    }
+    /// peer_kick {account, unit, secs}: reject the pinned GCS's IP until
+    /// p_until_ms and free the lock; returns the kicked address
+    fn kick(&mut self, _p_until_ms: i64, _p_ctx: &mut PolicyCtx) -> Option<SocketAddr> {
+        None
+    }
 }
 
 /// What a hook factory knows about the pair it builds a policy for.
@@ -929,6 +939,18 @@ impl RelayPairs {
         let Ok(v_ip) = p_ip.parse::<std::net::IpAddr>() else {
             return json!({ "applied": false, "error": "bad_request" });
         };
+        let v_until = self.reject_until(p_secs);
+        let v_applied = {
+            let sh = &mut *shared_lock(&v_pair);
+            let mut v_ctx = PolicyCtx::new(&mut sh.m_peers, self.now());
+            sh.m_policy.reject(v_ip, v_until, &mut v_ctx)
+        };
+        json!({ "applied": v_applied })
+    }
+
+    /// Shared secs parsing for peer_reject/peer_kick: default
+    /// gcs_reject_default_s, capped at gcs_reject_max_s.
+    fn reject_until(&self, p_secs: Option<&Value>) -> i64 {
         let v_secs = match p_secs {
             Some(v) => {
                 let v = js_number(Some(v));
@@ -936,13 +958,79 @@ impl RelayPairs {
             }
             None => self.m.m_gcs_reject_default_ms as f64 / 1000.0,
         };
-        let v_until = self.now() + (v_secs * 1000.0) as i64;
-        let v_applied = {
+        self.now() + (v_secs * 1000.0) as i64
+    }
+
+    /// peer_switch {account, unit, ip, port}: approve the waiting request
+    /// — the lock moves to that address in one step, so no third source
+    /// can take it in between. Only the exact waiting address applies;
+    /// anything else is {applied:false} and changes nothing.
+    /// @returns {applied} | {applied:false, error: bad_request}
+    pub async fn peer_switch(&self, p_account: &Value, p_unit: &Value, p_ip: &str, p_port: Option<&Value>) -> Value {
+        let st = self.m.m_state.lock().await;
+        let Some(v_pair) = st.m_pairs.get(&pair_key(p_account, p_unit)).cloned() else {
+            return json!({ "applied": false });
+        };
+        let (Ok(v_ip), Some(v_port)) = (p_ip.parse::<std::net::IpAddr>(), p_port.and_then(|v| v.as_u64())) else {
+            return json!({ "applied": false, "error": "bad_request" });
+        };
+        if v_port == 0 || v_port > u16::MAX as u64 {
+            return json!({ "applied": false, "error": "bad_request" });
+        }
+        let v_addr = SocketAddr::new(v_ip, v_port as u16);
+        let (v_applied, v_changed, v_switch) = {
             let sh = &mut *shared_lock(&v_pair);
             let mut v_ctx = PolicyCtx::new(&mut sh.m_peers, self.now());
-            sh.m_policy.reject(v_ip, v_until, &mut v_ctx)
+            let v_applied = sh.m_policy.approve(v_addr, &mut v_ctx);
+            (v_applied, v_ctx.changed(), v_ctx.gcs_switch().map(str::to_string))
         };
+        if v_changed {
+            self.persist_needed();
+        }
+        if let Some(v_reason) = v_switch {
+            self.emit(&PairEvent::GcsSwitched {
+                account: p_account.clone(),
+                unit: p_unit.clone(),
+                owner: shared_lock(&v_pair).m_owner.clone(),
+                from_ip: v_addr.ip().to_string(),
+                from_port: v_addr.port(),
+                reason: v_reason,
+            });
+        }
         json!({ "applied": v_applied })
+    }
+
+    /// peer_kick {account, unit, secs?}: reject the current GCS's IP for
+    /// secs (default gcs_reject_default_s, capped at gcs_reject_max_s)
+    /// and free the lock, so the next other source can take it.
+    /// @returns {applied} (false when the pair or the pin is absent)
+    pub async fn peer_kick(&self, p_account: &Value, p_unit: &Value, p_secs: Option<&Value>) -> Value {
+        let st = self.m.m_state.lock().await;
+        let Some(v_pair) = st.m_pairs.get(&pair_key(p_account, p_unit)).cloned() else {
+            return json!({ "applied": false });
+        };
+        let v_until = self.reject_until(p_secs);
+        let (v_kicked, v_changed, v_switch) = {
+            let sh = &mut *shared_lock(&v_pair);
+            let mut v_ctx = PolicyCtx::new(&mut sh.m_peers, self.now());
+            let v_kicked = sh.m_policy.kick(v_until, &mut v_ctx);
+            (v_kicked, v_ctx.changed(), v_ctx.gcs_switch().map(str::to_string))
+        };
+        let Some(v_old) = v_kicked else { return json!({ "applied": false }) };
+        if v_changed {
+            self.persist_needed();
+        }
+        if let Some(v_reason) = v_switch {
+            self.emit(&PairEvent::GcsSwitched {
+                account: p_account.clone(),
+                unit: p_unit.clone(),
+                owner: shared_lock(&v_pair).m_owner.clone(),
+                from_ip: v_old.ip().to_string(),
+                from_port: v_old.port(),
+                reason: v_reason,
+            });
+        }
+        json!({ "applied": true })
     }
 
     /// @returns {owner, online} of the pair, or None.
