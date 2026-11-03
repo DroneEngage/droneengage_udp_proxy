@@ -30,6 +30,7 @@ use base64::engine::DecodePaddingMode;
 use base64::Engine as _;
 use rand::RngCore;
 use serde_json::{json, Map, Value};
+use std::collections::HashSet;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use subtle::ConstantTimeEq;
 
@@ -48,6 +49,32 @@ pub const DROP_UNPINNED: &str = "gcs_unpinned";
 /// for gcs_idle_release_s
 pub const SWITCH_SAME_IP: &str = "same_ip";
 pub const SWITCH_IDLE: &str = "idle";
+/// drop reason for sources rejected by peer_reject or a timed-out attempt
+pub const DROP_REJECTED: &str = "gcs_rejected";
+/// at most one gcs_attempt push per this many ms per pair
+const ATTEMPT_PUSH_MIN_MS: i64 = 3000;
+/// distinct "other" sources remembered while a request waits
+const ATTEMPT_SEEN_MAX: usize = 4096;
+
+/// gcs_request_timeout_s / gcs_reject_default_s / gcs_reject_max_s /
+/// gcs_max_rejects, in ms (GL-0106).
+#[derive(Clone, Copy)]
+pub struct GcsRejectCfg {
+    pub request_timeout_ms: i64,
+    pub reject_default_ms: i64,
+    pub reject_max_ms: i64,
+    pub max_rejects: usize,
+}
+
+/// One dropped source waiting for an operator's answer. A waiting request
+/// pushes gcs_attempt once (rate-limited); other sources meanwhile only
+/// raise `others`.
+struct GcsAttempt {
+    src: SocketAddr,
+    since_ms: i64,
+    others: u64,
+    seen: HashSet<SocketAddr>,
+}
 pub const DROP_UNIT_UNPINNED: &str = "unit_unpinned";
 pub const DROP_UNIT_BAD_HELLO: &str = "unit_bad_hello";
 
@@ -126,6 +153,15 @@ pub struct GcsPolicy {
     /// unit-side datagrams never keep a pin alive). Not persisted: after an
     /// import the pin counts as heard just now.
     m_gcs_last_heard_ms: i64,
+    /// attempt/reject knobs (GL-0106)
+    m_cfg: GcsRejectCfg,
+    /// the single waiting connection attempt, if any
+    m_gcs_attempt: Option<GcsAttempt>,
+    /// rejected GCS IPs with expiry (insertion order; oldest evicted at
+    /// max_rejects). Not persisted.
+    m_gcs_rejects: Vec<(IpAddr, i64)>,
+    /// rate limit for gcs_attempt pushes
+    m_gcs_last_attempt_push_ms: i64,
     /// set when the unit advertised cap 'tk'
     m_token: Option<[u8; TOKEN_BYTES]>,
     /// source of the last valid hello
@@ -136,13 +172,18 @@ impl GcsPolicy {
     /// @param p_opts   the open request's ms (gcs_ips seeds the allowlist)
     /// @param p_policy gcs_peer_policy from the configuration
     /// @param p_gcs_idle_release_ms gcs_idle_release_s in ms
-    pub fn new(p_opts: &Value, p_policy: Option<&str>, p_gcs_idle_release_ms: i64) -> GcsPolicy {
+    /// @param p_cfg    attempt/reject knobs
+    pub fn new(p_opts: &Value, p_policy: Option<&str>, p_gcs_idle_release_ms: i64, p_cfg: GcsRejectCfg) -> GcsPolicy {
         let mut v_policy = GcsPolicy {
             m_policy: policy_name(p_policy),
             m_allowlist: Vec::new(),
             m_pin: None,
             m_gcs_idle_release_ms: p_gcs_idle_release_ms,
             m_gcs_last_heard_ms: 0,
+            m_cfg: p_cfg,
+            m_gcs_attempt: None,
+            m_gcs_rejects: Vec::new(),
+            m_gcs_last_attempt_push_ms: 0,
             m_token: None,
             m_unit_pin: None,
         };
@@ -204,6 +245,62 @@ impl GcsPolicy {
         p_ctx.set_peer(SIDE_UNIT, Some(p_from));
         Verdict::Forward
     }
+
+    /// A GCS datagram dropped as unpinned in tofu mode (GL-0106): reject
+    /// list first (matched by IP, so a new port cannot escape), then the
+    /// single waiting attempt - the first source pushes gcs_attempt
+    /// (rate-limited), the same source just waits, other sources only
+    /// raise `others`. An attempt idle for gcs_request_timeout_s counts
+    /// as a reject for gcs_reject_default_s.
+    fn attempt_drop(&mut self, p_from: SocketAddr, p_ctx: &mut PolicyCtx) -> Verdict {
+        let v_now = p_ctx.now_ms();
+        if self
+            .m_gcs_attempt
+            .as_ref()
+            .map(|a| v_now - a.since_ms >= self.m_cfg.request_timeout_ms)
+            .unwrap_or(false)
+        {
+            let v_src = self.m_gcs_attempt.take().unwrap().src.ip();
+            self.reject_ip(v_src, v_now + self.m_cfg.reject_default_ms, v_now);
+        }
+        if self.m_gcs_rejects.iter().any(|(ip, until)| *ip == p_from.ip() && *until > v_now) {
+            return Verdict::drop(DROP_REJECTED);
+        }
+        match &mut self.m_gcs_attempt {
+            None => {
+                self.m_gcs_attempt =
+                    Some(GcsAttempt { src: p_from, since_ms: v_now, others: 0, seen: HashSet::new() });
+                if self.m_gcs_last_attempt_push_ms == 0
+                    || v_now - self.m_gcs_last_attempt_push_ms >= ATTEMPT_PUSH_MIN_MS
+                {
+                    self.m_gcs_last_attempt_push_ms = v_now;
+                    p_ctx.notify_gcs_attempt(0);
+                }
+            }
+            Some(v_att) if v_att.src != p_from => {
+                if v_att.seen.len() < ATTEMPT_SEEN_MAX && v_att.seen.insert(p_from) {
+                    v_att.others += 1;
+                }
+            }
+            Some(_) => {}
+        }
+        Verdict::drop(DROP_UNPINNED)
+    }
+
+    /// Reject p_ip until p_until_ms (engine ms). Expired entries are
+    /// pruned, an existing entry is extended, and when the list is full
+    /// the oldest entry is evicted.
+    fn reject_ip(&mut self, p_ip: IpAddr, p_until_ms: i64, p_now: i64) {
+        self.m_gcs_rejects.retain(|(_, u)| *u > p_now);
+        if let Some(v_e) = self.m_gcs_rejects.iter_mut().find(|(ip, _)| *ip == p_ip) {
+            v_e.1 = v_e.1.max(p_until_ms);
+            return;
+        }
+        if self.m_gcs_rejects.len() >= self.m_cfg.max_rejects {
+            self.m_gcs_rejects.remove(0);
+        }
+        self.m_gcs_rejects.push((p_ip, p_until_ms));
+    }
 }
 
 impl PairPolicy for GcsPolicy {
@@ -225,6 +322,7 @@ impl PairPolicy for GcsPolicy {
                     None => {
                         self.m_pin = Some(p_from);
                         self.m_gcs_last_heard_ms = p_ctx.now_ms();
+                        self.m_gcs_attempt = None;
                         p_ctx.notify_change();
                     }
                     Some(v_pin) if v_pin != p_from => {
@@ -243,10 +341,11 @@ impl PairPolicy for GcsPolicy {
                             Some(v_reason) => {
                                 self.m_pin = Some(p_from);
                                 self.m_gcs_last_heard_ms = p_ctx.now_ms();
+                                self.m_gcs_attempt = None;
                                 p_ctx.notify_change();
                                 p_ctx.notify_gcs_switch(v_reason);
                             }
-                            None => return Verdict::drop(DROP_UNPINNED),
+                            None => return self.attempt_drop(p_from, p_ctx),
                         }
                     }
                     Some(_) => self.m_gcs_last_heard_ms = p_ctx.now_ms(),
@@ -286,6 +385,7 @@ impl PairPolicy for GcsPolicy {
         match p_side {
             "gcs" => {
                 self.m_pin = None;
+                self.m_gcs_attempt = None;
                 p_ctx.set_peer(SIDE_GCS, None);
                 p_ctx.notify_change();
                 true
@@ -298,6 +398,16 @@ impl PairPolicy for GcsPolicy {
             }
             _ => false,
         }
+    }
+
+    /// peer_reject: reject an IP until p_until_ms. A waiting attempt from
+    /// the same IP is decided - it is removed.
+    fn reject(&mut self, p_ip: IpAddr, p_until_ms: i64, p_ctx: &mut PolicyCtx) -> bool {
+        if self.m_gcs_attempt.as_ref().map(|a| a.src.ip()) == Some(p_ip) {
+            self.m_gcs_attempt = None;
+        }
+        self.reject_ip(p_ip, p_until_ms, p_ctx.now_ms());
+        true
     }
 
     /// A later open for the same pair may bring more GCS IPs, or advertise
@@ -363,6 +473,18 @@ impl PairPolicy for GcsPolicy {
                 v_gcs.insert("ip".into(), json!(v_pin.ip().to_string()));
                 v_gcs.insert("port".into(), json!(v_pin.port()));
             }
+            if let Some(v_att) = &self.m_gcs_attempt {
+                v_gcs.insert(
+                    "attempt".into(),
+                    json!({ "ip": v_att.src.ip().to_string(), "port": v_att.src.port(), "others": v_att.others }),
+                );
+            }
+            if !self.m_gcs_rejects.is_empty() {
+                v_gcs.insert(
+                    "rejected".into(),
+                    json!(self.m_gcs_rejects.iter().map(|(ip, u)| json!({ "ip": ip.to_string(), "until_ms": u })).collect::<Vec<_>>()),
+                );
+            }
         }
         if v_mode == POLICY_ALLOWLIST {
             v_gcs.insert("allowlist".into(), json!(self.m_allowlist));
@@ -397,7 +519,8 @@ mod tests {
 
     #[test]
     fn token_hello_pins_and_bad_hello_drops() {
-        let mut p = GcsPolicy::new(&json!({ "cap": ["tk"] }), Some("open"), 30_000);
+        let v_cfg = GcsRejectCfg { request_timeout_ms: 15_000, reject_default_ms: 10_000, reject_max_ms: 3_600_000, max_rejects: 32 };
+        let mut p = GcsPolicy::new(&json!({ "cap": ["tk"] }), Some("open"), 30_000, v_cfg);
         let tk = p.m_token.unwrap();
         let mut peers = [None, None];
         let mut ctx = PolicyCtx::new(&mut peers, 1_000);
@@ -411,7 +534,7 @@ mod tests {
         assert_eq!(p.reply()["tk"].as_str().unwrap().len(), 22);
 
         let exported = p.export();
-        let mut q = GcsPolicy::new(&json!({}), Some("open"), 30_000);
+        let mut q = GcsPolicy::new(&json!({}), Some("open"), 30_000, v_cfg);
         let mut peers2 = [None, None];
         let mut ctx2 = PolicyCtx::new(&mut peers2, 1_000);
         q.import(&exported, &mut ctx2);

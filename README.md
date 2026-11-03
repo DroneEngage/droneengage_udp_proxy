@@ -66,6 +66,7 @@ pairs.block(&account, &unit, true).await;       // {applied}
 pairs.mark_offline(&account, &unit).await;  pairs.mark_online(&account, &unit).await;
 pairs.recreate(&account, &unit).await;          // same ports, keeps the block
 pairs.peer_change_port(&account, &unit).await;  // new random socket2 port, emits Changed
+pairs.peer_reject(&account, &unit, "10.1.2.3", None).await;  // ban a GCS IP (secs caps via config)
 pairs.list(None).await;  pairs.stats().await;  pairs.shutdown().await;
 pairs.on(|ev| match ev {
     PairEvent::Closed { reason, .. } => {}      // idle | recreate_failed | admin_close | owner_lost
@@ -107,6 +108,25 @@ Either move pushes `gcs_switched` with the new source and the reason
 kept in the state file across restarts, but the idle clock is not: a
 restored pin counts as heard at the restart, so a restart can never make a
 lock look idle.
+
+A source dropped as `gcs_unpinned` does not just raise a counter: the
+pair keeps one *waiting request* and pushes `gcs_attempt` with the
+source's address — that is how the operator learns a GCS is knocking.
+Further packets from the same source do not push again, and other
+sources only raise the `others` count (faked addresses can look like
+endless new sources), with the push rate-limited to at most one every
+three seconds per pair. If nobody answers, the request expires after
+`gcs_request_timeout_s` (default 15 s) and the source is rejected for
+`gcs_reject_default_s` (default 10 s). Rejected sources are matched by
+IP — a new port cannot escape — drop under `gcs_rejected`, and raise no
+new attempt until they expire. `peer_reject {account, unit, ip, secs}`
+bans an IP outright (`secs` optional, default `gcs_reject_default_s`,
+capped at `gcs_reject_max_s`). The reject list holds at most
+`gcs_max_rejects` entries per pair (the oldest is evicted) and is never
+saved to the state file. A pin landing or a `peer_reset` clears a
+waiting attempt; `list` rows show the waiting `attempt` and the live
+`rejected` list under `pinned.gcs`, and `stats` counts
+`rejected.gcs_rejected`.
 
 `peer_change_port` is the operator's escape hatch when a forgotten or
 misconfigured GCS keeps sending to the port: socket2 is rebound on a new
@@ -200,6 +220,7 @@ closes the connection with code 1008.
 | `peer_allow` | `account, unit, ips[]` | `{applied}`; adds IPs to the GCS allowlist | owner only |
 | `peer_reset` | `account, unit, side: 'gcs'\|'unit'` | `{applied}`; `gcs` clears the TOFU pin so the next source pins, `unit` clears the hello pin | owner only |
 | `peer_change_port` | `account, unit` | `{applied}` (`no_ports` when the range is full); rebinds socket2 on a new random free port inside `udp_port_range` and clears its lock, so a stray source that keeps sending to the old port is shaken off — the next source on the new port pins (allowlist: the next allowed source). socket1 stays put, so the drone needs no new address. A `changed` push follows, carrying the new port | owner only |
+| `peer_reject` | `account, unit, ip, secs?` | `{applied}`; rejects the IP for `secs` (default `gcs_reject_default_s`, capped at `gcs_reject_max_s`) — the source drops under `gcs_rejected`, matched by IP so a new port cannot escape | owner only |
 | `block` | `account, unit, blocked` | `{applied}` | any peer |
 | `list` | `account?` | `{relay_id, pairs[]}` | any peer |
 | `stats` | — | `{relay_id, pairs, ports_free, rejected{...}}` | any peer |
@@ -209,6 +230,7 @@ closes the connection with code 1008.
 | `closed` | `{account, unit, owner, reason}`, where `reason` is `idle`, `recreate_failed`, `admin_close` or `owner_lost` |
 | `changed` | `{account, unit, owner, socket1, socket2}`, for when a pair's ports change (a moved lease at restore, `peer_change_port`) |
 | `gcs_switched` | `{account, unit, owner, from_ip, from_port, reason}` — the tofu pin moved by itself to `from_ip:from_port`; `reason` is `same_ip` or `idle` |
+| `gcs_attempt` | `{account, unit, owner, from_ip, from_port, others}` — a new source knocked on a locked tofu pair and is waiting; `others` counts the distinct other sources seen meanwhile |
 
 Pushes go to every authenticated peer and carry `owner`. Each comm server
 acts on its own pairs.
@@ -269,6 +291,10 @@ checkout root, so the shipped `./...` paths work as before.
 | `state_file` | `""` | lease file (e.g. `./data/leases.json`, relative to the working directory); empty = in-memory only |
 | `gcs_peer_policy` | `"open"` in the shipped file; `allowlist_then_tofu` when unset | GCS-side pinning, see above |
 | `gcs_idle_release_s` | `30` | GCS silence after which a tofu pin is released to the next source; `0` = never |
+| `gcs_request_timeout_s` | `15` | how long a dropped GCS source's attempt waits before counting as a reject |
+| `gcs_reject_default_s` | `10` | reject duration when an attempt times out or `peer_reject` omits `secs` |
+| `gcs_reject_max_s` | `3600` | cap on `peer_reject`'s `secs` |
+| `gcs_max_rejects` | `32` | rejected-IP entries kept per pair; the oldest is evicted when full |
 | `require_unit_token` | `false` | `true`: refuse units that don't advertise `cap: ["tk"]` (`token_required`) |
 | `max_pps_per_socket`, `max_bps_per_socket` | `2000`, `4000000` | inbound rate limits per socket, 0 = off |
 | `ignoreLog`, `log_directory`, `debug_logging`, `dashboard_enable` | `false`, `"./logs/"`, `false`, `false` | logging / dashboard |

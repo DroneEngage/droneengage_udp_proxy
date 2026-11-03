@@ -611,7 +611,7 @@ fn switched_json(p_events: &Arc<Mutex<Vec<PairEvent>>>) -> Vec<Value> {
 async fn tofu_a_stranger_is_dropped_while_the_pinned_gcs_was_heard_inside_gcs_idle_release_s() {
     let v_clock = FakeClock::new();
     let (v_engine, _) = make_engine(
-        json!({ "gcs_peer_policy": "tofu", "gcs_idle_release_s": 30 }),
+        json!({ "gcs_peer_policy": "tofu", "gcs_idle_release_s": 30, "gcs_request_timeout_s": 60 }),
         EngineDeps { now: Some(v_clock.clock()), ..Default::default() },
     );
     let v_events = record(&v_engine);
@@ -851,5 +851,209 @@ async fn unrequested_ports_are_not_handed_out_in_ascending_order() {
         !v_ports.windows(2).all(|w| w[1] > w[0]),
         "12 ports dealt strictly ascending — that is a cursor, not a random pick"
     );
+    v_engine.shutdown().await;
+}
+
+// ----------------------------------------------------------------------
+
+/// Collects gcs_attempt events as json.
+fn attempt_json(p_events: &Arc<Mutex<Vec<PairEvent>>>) -> Vec<Value> {
+    p_events
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|e| matches!(e, PairEvent::GcsAttempt { .. }))
+        .map(|e| e.to_json())
+        .collect()
+}
+
+/// A stranger's first packet pushes gcs_attempt with its IP and port and
+/// is not forwarded; repeats while it waits push nothing new.
+#[tokio::test]
+async fn tofu_a_stranger_pushes_gcs_attempt_once_and_is_not_forwarded() {
+    let v_clock = FakeClock::new();
+    let (v_engine, _) = make_engine(
+        json!({ "gcs_peer_policy": "tofu" }),
+        EngineDeps { now: Some(v_clock.clock()), ..Default::default() },
+    );
+    let v_events = record(&v_engine);
+    let v_r = v_engine.open(OpenParams::new("A", "u1").owner("S1")).await;
+    let v_drone = Udp::bind("127.0.0.1").await;
+    let v_gcs = Udp::bind("127.0.0.1").await;
+    learn_peers(&v_engine, &v_r, &v_drone, &v_gcs).await;
+
+    let v_stranger = Udp::bind("127.0.0.2").await;
+    v_stranger.send(port_of(&v_r, "socket2"), "inject1").await;
+    assert!(
+        wait_for(|| async { attempt_json(&v_events).len() == 1 }, 2000).await,
+        "gcs_attempt pushed"
+    );
+    let v_ev = attempt_json(&v_events)[0].clone();
+    assert_eq!(v_ev["account"], "A");
+    assert_eq!(v_ev["unit"], "u1");
+    assert_eq!(v_ev["owner"], "S1");
+    assert_eq!(v_ev["from_ip"], "127.0.0.2");
+    assert_eq!(v_ev["from_port"], v_stranger.port() as i64);
+    assert_eq!(v_ev["others"], 0);
+    assert!(!v_drone.got("inject1", 300).await, "stranger packet not forwarded");
+
+    v_stranger.send(port_of(&v_r, "socket2"), "inject2").await;
+    sleep_ms(300).await;
+    assert_eq!(attempt_json(&v_events).len(), 1, "no second push while it waits");
+    let v_row = row(&v_engine, "u1").await;
+    assert_eq!(v_row["pinned"]["gcs"]["attempt"]["ip"], "127.0.0.2");
+    assert_eq!(v_row["pinned"]["gcs"]["attempt"]["port"], v_stranger.port() as i64);
+    v_engine.shutdown().await;
+}
+
+/// Many distinct sources leave one waiting request: 'others' counts them
+/// and pushes stay within the rate limit (GL-0106).
+#[tokio::test]
+async fn tofu_many_strangers_leave_one_waiting_attempt_and_count_others() {
+    let v_clock = FakeClock::new();
+    let (v_engine, _) = make_engine(
+        json!({ "gcs_peer_policy": "tofu" }),
+        EngineDeps { now: Some(v_clock.clock()), ..Default::default() },
+    );
+    let v_events = record(&v_engine);
+    let v_r = v_engine.open(OpenParams::new("A", "u1").owner("S1")).await;
+    let v_drone = Udp::bind("127.0.0.1").await;
+    let v_gcs = Udp::bind("127.0.0.1").await;
+    learn_peers(&v_engine, &v_r, &v_drone, &v_gcs).await;
+
+    let v_n = 40;
+    let mut v_strangers = Vec::new();
+    for _ in 0..v_n {
+        let s = Udp::bind("127.0.0.2").await;
+        s.send(port_of(&v_r, "socket2"), "knock").await;
+        v_strangers.push(s);
+    }
+    assert!(wait_for(|| async { attempt_json(&v_events).len() == 1 }, 2000).await);
+    sleep_ms(300).await;
+    assert_eq!(attempt_json(&v_events).len(), 1, "one push for the flood");
+    assert!(
+        wait_for(|| async {
+            row(&v_engine, "u1").await["pinned"]["gcs"]["attempt"]["others"] == json!(v_n - 1)
+        }, 2000)
+        .await,
+        "others counts the distinct sources"
+    );
+    // the waiters are all dropped, none reach the drone
+    assert!(!v_drone.got("knock", 300).await);
+    drop(v_strangers);
+    v_engine.shutdown().await;
+}
+
+/// An unanswered request expires after gcs_request_timeout_s and counts
+/// as a reject for gcs_reject_default_s; after that reject expires a new
+/// attempt can be raised.
+#[tokio::test]
+async fn tofu_an_unanswered_attempt_expires_into_a_reject_then_a_new_attempt_can_form() {
+    let v_clock = FakeClock::new();
+    let (v_engine, _) = make_engine(
+        json!({ "gcs_peer_policy": "tofu", "gcs_request_timeout_s": 15, "gcs_reject_default_s": 10 }),
+        EngineDeps { now: Some(v_clock.clock()), ..Default::default() },
+    );
+    let v_events = record(&v_engine);
+    let v_r = v_engine.open(OpenParams::new("A", "u1").owner("S1")).await;
+    let v_s2 = port_of(&v_r, "socket2");
+    let v_gcs = Udp::bind("127.0.0.1").await;
+    v_gcs.send(v_s2, "pin").await;
+    assert!(wait_for(|| async { row(&v_engine, "u1").await["pinned"]["gcs"]["port"] == v_gcs.port() }, 2000).await);
+
+    let v_stranger1 = Udp::bind("127.0.0.2").await;
+    v_stranger1.send(v_s2, "knock").await;
+    assert!(wait_for(|| async { attempt_json(&v_events).len() == 1 }, 2000).await);
+
+    // 16s of silence: the attempt expired; the next datagram (from a new
+    // source) makes it a reject and starts the new attempt
+    v_clock.advance(16_000);
+    let v_stranger2 = Udp::bind("127.0.0.3").await;
+    v_stranger2.send(v_s2, "knock").await;
+    assert!(wait_for(|| async { attempt_json(&v_events).len() == 2 }, 2000).await, "new attempt pushed");
+    assert!(
+        wait_for(|| async {
+            let g = &row(&v_engine, "u1").await["pinned"]["gcs"];
+            g["attempt"]["ip"] == "127.0.0.3"
+                && g["rejected"].as_array().map(|r| r.iter().any(|e| e["ip"] == "127.0.0.2")).unwrap_or(false)
+        }, 2000)
+        .await,
+        "expired attempt became a reject, new attempt waits"
+    );
+
+    // the rejected IP keeps dropping as gcs_rejected even from a new port
+    let v_stranger1b = Udp::bind("127.0.0.2").await;
+    v_stranger1b.send(v_s2, "knock").await;
+    sleep_ms(300).await;
+    assert_eq!(attempt_json(&v_events).len(), 2, "rejected sources raise no attempt");
+    let v_stats = v_engine.stats().await;
+    assert!(v_stats["rejected"]["gcs_rejected"].as_i64().unwrap_or(0) >= 1, "gcs_rejected counted");
+
+    // past the default the same source can attempt again
+    v_clock.advance(11_000);
+    let v_stranger2b = Udp::bind("127.0.0.3").await;
+    v_stranger2b.send(v_s2, "knock").await;
+    sleep_ms(300).await;
+    assert_eq!(attempt_json(&v_events).len(), 2, "still waiting on attempt2");
+    v_stranger1b.send(v_s2, "knock").await;
+    sleep_ms(300).await;
+    assert_eq!(attempt_json(&v_events).len(), 2, "reject expired but attempt2 still waits -> just an other");
+    v_engine.shutdown().await;
+}
+
+/// peer_reject holds a source for the requested secs - matched by IP so a
+/// new port cannot escape - and the reject list never exceeds its maximum.
+#[tokio::test]
+async fn peer_reject_holds_a_source_across_ports_and_the_list_stays_capped() {
+    let v_clock = FakeClock::new();
+    let (v_engine, _) = make_engine(
+        json!({ "gcs_peer_policy": "tofu", "gcs_max_rejects": 4, "gcs_reject_default_s": 10 }),
+        EngineDeps { now: Some(v_clock.clock()), ..Default::default() },
+    );
+    let v_events = record(&v_engine);
+    let v_r = v_engine.open(OpenParams::new("A", "u1").owner("S1")).await;
+    let v_s2 = port_of(&v_r, "socket2");
+    let v_gcs = Udp::bind("127.0.0.1").await;
+    v_gcs.send(v_s2, "pin").await;
+    assert!(wait_for(|| async { row(&v_engine, "u1").await["pinned"]["gcs"]["port"] == v_gcs.port() }, 2000).await);
+
+    let v_rep = v_engine.peer_reject(&a("A"), &a("u1"), "127.0.0.2", Some(&json!(600))).await;
+    assert_eq!(v_rep["applied"], true);
+    for _ in 0..2 {
+        let s = Udp::bind("127.0.0.2").await;
+        s.send(v_s2, "knock").await;
+        sleep_ms(150).await;
+        drop(s);
+    }
+    assert_eq!(attempt_json(&v_events).len(), 0, "rejected sources raise no attempt");
+    let v_stats = v_engine.stats().await;
+    assert!(v_stats["rejected"]["gcs_rejected"].as_i64().unwrap_or(0) >= 2);
+
+    // still rejected at 599s, free to attempt again past 600s
+    v_clock.advance(599_000);
+    let s = Udp::bind("127.0.0.2").await;
+    s.send(v_s2, "knock").await;
+    sleep_ms(200).await;
+    assert_eq!(attempt_json(&v_events).len(), 0);
+    // the pin must be alive or the stranger's packet switches it instead
+    v_gcs.send(v_s2, "still-here").await;
+    v_clock.advance(2_000);
+    s.send(v_s2, "knock").await;
+    assert!(wait_for(|| async { attempt_json(&v_events).len() == 1 }, 2000).await, "past the reject a new attempt forms");
+    drop(s);
+
+    // the list stays under gcs_max_rejects: oldest evicted
+    for i in 10..20 {
+        let v_rep = v_engine.peer_reject(&a("A"), &a("u1"), &format!("10.0.0.{}", i), Some(&json!(60))).await;
+        assert_eq!(v_rep["applied"], true);
+    }
+    let v_g = &row(&v_engine, "u1").await["pinned"]["gcs"];
+    let v_rejected = v_g["rejected"].as_array().unwrap();
+    assert_eq!(v_rejected.len(), 4, "reject list capped at gcs_max_rejects");
+    assert!(!v_rejected.iter().any(|e| e["ip"] == "127.0.0.2"), "oldest evicted");
+
+    // peer_reject on a missing pair or a bad IP is not applied
+    assert_eq!(v_engine.peer_reject(&a("A"), &a("nope"), "127.0.0.2", Some(&json!(60))).await["applied"], false);
+    assert_eq!(v_engine.peer_reject(&a("A"), &a("u1"), "not-an-ip", Some(&json!(60))).await["applied"], false);
     v_engine.shutdown().await;
 }

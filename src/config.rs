@@ -159,6 +159,15 @@ pub struct Config {
     /// seconds of GCS silence after which the tofu pin can move to a new
     /// source; 0 = never released
     pub gcs_idle_release_s: f64,
+    /// seconds a dropped GCS source's connection attempt waits for an
+    /// answer before it counts as a reject
+    pub gcs_request_timeout_s: f64,
+    /// default reject duration (seconds) when peer_reject omits secs
+    pub gcs_reject_default_s: f64,
+    /// cap (seconds) on peer_reject's secs
+    pub gcs_reject_max_s: f64,
+    /// rejected-IP entries kept per pair; the oldest is evicted when full
+    pub gcs_max_rejects: i64,
     pub max_pps_per_socket: f64,
     pub max_bps_per_socket: f64,
 
@@ -217,6 +226,10 @@ impl Config {
             require_unit_token: is_true(g("require_unit_token")),
             gcs_peer_policy: opt_string(g("gcs_peer_policy")),
             gcs_idle_release_s: js_number_or(g("gcs_idle_release_s"), 30.0),
+            gcs_request_timeout_s: js_number_or(g("gcs_request_timeout_s"), 15.0),
+            gcs_reject_default_s: js_number_or(g("gcs_reject_default_s"), 10.0),
+            gcs_reject_max_s: js_number_or(g("gcs_reject_max_s"), 3600.0),
+            gcs_max_rejects: js_parse_int(g("gcs_max_rejects")).filter(|v| *v > 0).unwrap_or(32),
             max_pps_per_socket: js_number_or(g("max_pps_per_socket"), 0.0),
             max_bps_per_socket: js_number_or(g("max_bps_per_socket"), 0.0),
             ignore_log: is_true(g("ignoreLog")),

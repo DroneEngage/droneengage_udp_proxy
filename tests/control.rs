@@ -543,10 +543,14 @@ async fn tofu_first_sender_pins_others_dropped_until_peer_reset_then_the_next_so
     assert!(!v_env.reaches_drone(&v_second, "second-again").await);
     assert_eq!(v_env.rejected("gcs_unpinned").await, 2);
     assert_eq!(v_env.telemetry_to(&[&v_first, &v_samehost], "hb-1").await, [false, true]);
-    assert_eq!(
-        v_env.row().await["pinned"]["gcs"],
-        json!({ "policy": "tofu", "mode": "tofu", "ip": "127.0.0.1", "port": v_samehost.port() })
-    );
+    {
+        // the stranger keeps knocking, so a waiting 'attempt' row is allowed
+        let g = &v_env.row().await["pinned"]["gcs"];
+        assert_eq!(g["policy"], "tofu");
+        assert_eq!(g["mode"], "tofu");
+        assert_eq!(g["ip"], "127.0.0.1");
+        assert_eq!(g["port"], v_samehost.port() as i64);
+    }
 
     let v_reset = v_env.x.request("peer_reset", json!({ "account": "A", "unit": "u1", "side": "gcs" })).await.unwrap();
     assert_eq!(v_reset["ms"], json!({ "applied": true }));
@@ -930,4 +934,65 @@ async fn without_a_token_socket1_keeps_last_sender_behaviour() {
     assert_eq!(rejected(&v_relay.pairs, "unit_unpinned").await, 0);
     v_x.close().await;
     v_relay.stop().await;
+}
+
+/// GL-0106: peer_reject is an owner op taking {ip, secs?}; a stranger's
+/// dropped packet pushes gcs_attempt to the owner, rejected sources
+/// raise no new attempt.
+#[tokio::test]
+async fn peer_reject_is_owner_only_rejects_by_ip_and_pushes_gcs_attempt() {
+    let v_env = Env::setup("tofu", json!({})).await;
+    let v_y = connect_authed(v_env.relay.port, ClientOpts::id("Y")).await;
+
+    let v_denied =
+        v_y.request("peer_reject", json!({ "account": "A", "unit": "u1", "ip": "127.0.0.2" })).await.unwrap();
+    assert_eq!(v_denied["success"], false);
+    assert_eq!(v_denied["error"], "not_owner");
+    assert_eq!(
+        v_env.x.request("peer_reject", json!({ "account": "A", "unit": "u1" })).await.unwrap()["error"],
+        "bad_request"
+    );
+
+    // a GCS must hold the pin first - with no pin the stranger would take it
+    let v_gcs = Udp::bind("127.0.0.1").await;
+    v_gcs.send(port_of(&v_env.ms, "socket2"), "hello").await;
+    assert!(
+        wait_for(|| async { v_env.row().await["pinned"]["gcs"]["port"] == v_gcs.port() }, 2000).await,
+        "gcs pinned"
+    );
+
+    // a stranger's dropped datagram pushes gcs_attempt to the owner
+    let v_stranger = Udp::bind("127.0.0.2").await;
+    v_stranger.send(port_of(&v_env.ms, "socket2"), "knock").await;
+    assert!(
+        wait_for(|| async { v_env.x.pushes().iter().any(|m| m["mt"] == "gcs_attempt") }, 2000).await,
+        "gcs_attempt pushed"
+    );
+    let v_ev = v_env.x.pushes().iter().find(|m| m["mt"] == "gcs_attempt").unwrap()["ms"].clone();
+    assert_eq!(v_ev["account"], "A");
+    assert_eq!(v_ev["unit"], "u1");
+    assert_eq!(v_ev["owner"], "X");
+    assert_eq!(v_ev["from_ip"], "127.0.0.2");
+    assert_eq!(v_ev["from_port"], v_stranger.port() as i64);
+    assert_eq!(v_ev["others"], 0);
+
+    let v_ok = v_env.x
+        .request("peer_reject", json!({ "account": "A", "unit": "u1", "ip": "127.0.0.2", "secs": 60 }))
+        .await
+        .unwrap();
+    assert_eq!(v_ok["ms"], json!({ "applied": true }));
+
+    // rejected by IP: the same source and a new port both drop silently
+    let v_stranger2 = Udp::bind("127.0.0.2").await;
+    v_stranger.send(port_of(&v_env.ms, "socket2"), "knock2").await;
+    v_stranger2.send(port_of(&v_env.ms, "socket2"), "knock3").await;
+    sleep_ms(300).await;
+    let v_pushes = v_env.x.pushes();
+    assert_eq!(
+        v_pushes.iter().filter(|m| m["mt"] == "gcs_attempt").count(),
+        1,
+        "rejected sources raise no new attempt"
+    );
+    v_y.close().await;
+    v_env.stop().await;
 }

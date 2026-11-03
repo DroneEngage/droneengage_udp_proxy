@@ -173,6 +173,14 @@ async fn main() {
             from_port,
             reason
         )),
+        PairEvent::GcsAttempt { account, unit, from_ip, from_port, others, .. } => v_log(&format!(
+            "gcs attempt on {}/{} from {}:{} others {}",
+            js_to_string(account),
+            js_to_string(unit),
+            from_ip,
+            from_port,
+            others
+        )),
     });
 
     if v_config.allow_fake_ssl {

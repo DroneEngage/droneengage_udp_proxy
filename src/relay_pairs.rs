@@ -57,7 +57,7 @@ use tokio::task::JoinHandle;
 use crate::config::Config;
 use crate::gcs_policy::{wants_token, GcsPolicy};
 use crate::state_store::StateStore;
-use crate::util::{js_parse_int, js_strict_eq, js_to_string};
+use crate::util::{js_number, js_parse_int, js_strict_eq, js_to_string};
 use crate::{null_log, Clock, LogFn};
 
 pub const SIDE_UNIT: u8 = 1;
@@ -74,7 +74,7 @@ pub const CLOSE_RECREATE_FAILED: &str = "recreate_failed";
 pub const CLOSE_ADMIN: &str = "admin_close";
 pub const CLOSE_OWNER_LOST: &str = "owner_lost";
 
-const REJECTED_COUNTERS: [&str; 11] = [
+const REJECTED_COUNTERS: [&str; 12] = [
     "rate_limit",
     "policy",
     "blocked",
@@ -82,6 +82,7 @@ const REJECTED_COUNTERS: [&str; 11] = [
     "no_ports",
     "gcs_not_allowed",
     "gcs_unpinned",
+    "gcs_rejected",
     "unit_unpinned",
     "unit_bad_hello",
     "token_required",
@@ -117,11 +118,12 @@ pub struct PolicyCtx<'a> {
     m_now_ms: i64,
     m_changed: bool,
     m_gcs_switch: Option<String>,
+    m_gcs_attempt: Option<u64>,
 }
 
 impl<'a> PolicyCtx<'a> {
     pub fn new(p_peers: &'a mut [Option<SocketAddr>; 2], p_now_ms: i64) -> Self {
-        PolicyCtx { m_peers: p_peers, m_now_ms: p_now_ms, m_changed: false, m_gcs_switch: None }
+        PolicyCtx { m_peers: p_peers, m_now_ms: p_now_ms, m_changed: false, m_gcs_switch: None, m_gcs_attempt: None }
     }
 
     /// Engine milliseconds (the Clock given to RelayPairs::new).
@@ -155,6 +157,17 @@ impl<'a> PolicyCtx<'a> {
     pub fn gcs_switch(&self) -> Option<&str> {
         self.m_gcs_switch.as_deref()
     }
+
+    /// The policy recorded a new waiting connection attempt (GL-0106):
+    /// the engine emits gcs_attempt with the datagram's source and the
+    /// count of other sources seen meanwhile.
+    pub fn notify_gcs_attempt(&mut self, p_others: u64) {
+        self.m_gcs_attempt = Some(p_others);
+    }
+
+    pub fn gcs_attempt(&self) -> Option<u64> {
+        self.m_gcs_attempt
+    }
 }
 
 /// Per-pair policy. Only `hook` is required.
@@ -185,6 +198,11 @@ pub trait PairPolicy: Send {
     fn describe(&self, _p_ctx: &PolicyCtx) -> Value {
         Value::Null
     }
+    /// peer_reject {account, unit, ip, secs}: reject an IP until
+    /// p_until_ms (engine clock)
+    fn reject(&mut self, _p_ip: std::net::IpAddr, _p_until_ms: i64, _p_ctx: &mut PolicyCtx) -> bool {
+        false
+    }
 }
 
 /// What a hook factory knows about the pair it builds a policy for.
@@ -210,6 +228,7 @@ pub enum PairEvent {
     Recreated { account: Value, unit: Value, owner: Option<String>, reason: String, ready: bool },
     Changed { account: Value, unit: Value, owner: Option<String>, socket1: Value, socket2: Value },
     GcsSwitched { account: Value, unit: Value, owner: Option<String>, from_ip: String, from_port: u16, reason: String },
+    GcsAttempt { account: Value, unit: Value, owner: Option<String>, from_ip: String, from_port: u16, others: u64 },
 }
 
 impl PairEvent {
@@ -219,6 +238,7 @@ impl PairEvent {
             PairEvent::Recreated { .. } => "recreated",
             PairEvent::Changed { .. } => "changed",
             PairEvent::GcsSwitched { .. } => "gcs_switched",
+            PairEvent::GcsAttempt { .. } => "gcs_attempt",
         }
     }
 
@@ -228,7 +248,8 @@ impl PairEvent {
             PairEvent::Closed { account, unit, owner, .. }
             | PairEvent::Recreated { account, unit, owner, .. }
             | PairEvent::Changed { account, unit, owner, .. }
-            | PairEvent::GcsSwitched { account, unit, owner, .. } => (account, unit, owner),
+            | PairEvent::GcsSwitched { account, unit, owner, .. }
+            | PairEvent::GcsAttempt { account, unit, owner, .. } => (account, unit, owner),
         };
         m.insert("account".into(), account.clone());
         m.insert("unit".into(), unit.clone());
@@ -251,6 +272,11 @@ impl PairEvent {
                 m.insert("from_ip".into(), json!(from_ip));
                 m.insert("from_port".into(), json!(from_port));
                 m.insert("reason".into(), json!(reason));
+            }
+            PairEvent::GcsAttempt { from_ip, from_port, others, .. } => {
+                m.insert("from_ip".into(), json!(from_ip));
+                m.insert("from_port".into(), json!(from_port));
+                m.insert("others".into(), json!(others));
             }
         }
         Value::Object(m)
@@ -527,6 +553,8 @@ struct Engine {
     m_max_pps: f64,
     m_max_bps: f64,
     m_require_unit_token: bool,
+    m_gcs_reject_default_ms: i64,
+    m_gcs_reject_max_ms: i64,
 }
 
 /// `parseInt(p_value, 10)` as a port, or 0.
@@ -603,9 +631,15 @@ impl RelayPairs {
         });
         let v_policy_name = p_config.gcs_peer_policy.clone();
         let v_gcs_idle_release_ms = (p_config.gcs_idle_release_s * 1000.0) as i64;
+        let v_gcs_cfg = crate::gcs_policy::GcsRejectCfg {
+            request_timeout_ms: (p_config.gcs_request_timeout_s * 1000.0) as i64,
+            reject_default_ms: (p_config.gcs_reject_default_s * 1000.0) as i64,
+            reject_max_ms: (p_config.gcs_reject_max_s * 1000.0) as i64,
+            max_rejects: p_config.gcs_max_rejects.max(1) as usize,
+        };
         let v_hook_factory = p_deps.hook_factory.unwrap_or_else(|| {
             Arc::new(move |_info: &HookInfo, p_opts: &Value| {
-                Box::new(GcsPolicy::new(p_opts, v_policy_name.as_deref(), v_gcs_idle_release_ms))
+                Box::new(GcsPolicy::new(p_opts, v_policy_name.as_deref(), v_gcs_idle_release_ms, v_gcs_cfg))
                     as Box<dyn PairPolicy>
             })
         });
@@ -644,6 +678,8 @@ impl RelayPairs {
             m_max_pps: p_config.max_pps_per_socket,
             m_max_bps: p_config.max_bps_per_socket,
             m_require_unit_token: p_config.require_unit_token,
+            m_gcs_reject_default_ms: (p_config.gcs_reject_default_s * 1000.0) as i64,
+            m_gcs_reject_max_ms: (p_config.gcs_reject_max_s * 1000.0) as i64,
         });
         // debounced state_file flush for changes made on the data path;
         // the task holds only a Weak, so it dies with the engine
@@ -879,6 +915,34 @@ impl RelayPairs {
         self.persist(&st);
         self.emit(&v_ev);
         json!({ "applied": true })
+    }
+
+    /// peer_reject {account, unit, ip, secs}: reject a GCS IP for secs
+    /// (default gcs_reject_default_s, capped at gcs_reject_max_s). The
+    /// reject list is per pair, matched by IP, and never persisted.
+    /// @returns {applied} | {applied:false, error: bad_request}
+    pub async fn peer_reject(&self, p_account: &Value, p_unit: &Value, p_ip: &str, p_secs: Option<&Value>) -> Value {
+        let st = self.m.m_state.lock().await;
+        let Some(v_pair) = st.m_pairs.get(&pair_key(p_account, p_unit)).cloned() else {
+            return json!({ "applied": false });
+        };
+        let Ok(v_ip) = p_ip.parse::<std::net::IpAddr>() else {
+            return json!({ "applied": false, "error": "bad_request" });
+        };
+        let v_secs = match p_secs {
+            Some(v) => {
+                let v = js_number(Some(v));
+                if v.is_finite() && v > 0.0 { v.min(self.m.m_gcs_reject_max_ms as f64 / 1000.0) } else { self.m.m_gcs_reject_default_ms as f64 / 1000.0 }
+            }
+            None => self.m.m_gcs_reject_default_ms as f64 / 1000.0,
+        };
+        let v_until = self.now() + (v_secs * 1000.0) as i64;
+        let v_applied = {
+            let sh = &mut *shared_lock(&v_pair);
+            let mut v_ctx = PolicyCtx::new(&mut sh.m_peers, self.now());
+            sh.m_policy.reject(v_ip, v_until, &mut v_ctx)
+        };
+        json!({ "applied": v_applied })
     }
 
     /// @returns {owner, online} of the pair, or None.
@@ -1472,7 +1536,7 @@ impl RelayPairs {
     /// close) drops instead of forwarding through a replaced socket or peer.
     fn on_datagram(&self, p_pair: &Arc<Pair>, p_idx: usize, p_gen: u64, p_buf: &[u8], p_from: SocketAddr) {
         let v_now = self.now();
-        let (v_changed, v_switch) = {
+        let (v_changed, v_switch, v_attempt) = {
             let sh = &mut *shared_lock(p_pair);
             if sh.m_closed || sh.m_sides[p_idx].m_gen != p_gen {
                 return;
@@ -1493,6 +1557,7 @@ impl RelayPairs {
             let v_verdict = sh.m_policy.hook(p_idx as u8 + 1, p_from, p_buf, &mut v_ctx);
             let v_changed = v_ctx.changed();
             let v_switch = v_ctx.gcs_switch().map(str::to_string);
+            let v_attempt = v_ctx.gcs_attempt();
             drop(v_ctx);
 
             let v_reject = match v_verdict {
@@ -1525,10 +1590,20 @@ impl RelayPairs {
             if let Some(r) = v_reject {
                 sh.reject(&r);
             }
-            (v_changed, v_switch.map(|r| (r, sh.m_owner.clone())))
+            (v_changed, v_switch.map(|r| (r, sh.m_owner.clone())), v_attempt.map(|o| (o, sh.m_owner.clone())))
         };
         if v_changed {
             self.persist_needed();
+        }
+        if let Some((v_others, v_owner)) = v_attempt {
+            self.emit(&PairEvent::GcsAttempt {
+                account: p_pair.m_account.clone(),
+                unit: p_pair.m_unit.clone(),
+                owner: v_owner,
+                from_ip: p_from.ip().to_string(),
+                from_port: p_from.port(),
+                others: v_others,
+            });
         }
         if let Some((v_reason, v_owner)) = v_switch {
             self.emit(&PairEvent::GcsSwitched {
