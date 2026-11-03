@@ -1654,11 +1654,8 @@ mod tests {
     use super::*;
     use serde_json::json;
 
-    /// A broadcast peer without SO_BROADCAST makes try_send_to fail
-    /// deterministically (EACCES) — a full/failing send must not count as tx.
-    #[tokio::test]
-    async fn a_failed_send_counts_send_fail_and_not_tx() {
-        let v_cfg = Config::from_value(
+    fn test_config() -> Config {
+        Config::from_value(
             json!({
                 "udp_bind_ip": "127.0.0.1",
                 "public_host": "127.0.0.1",
@@ -1672,7 +1669,14 @@ mod tests {
                 "max_bps_per_socket": 0
             }),
             ".",
-        );
+        )
+    }
+
+    /// A broadcast peer without SO_BROADCAST makes try_send_to fail
+    /// deterministically (EACCES) — a full/failing send must not count as tx.
+    #[tokio::test]
+    async fn a_failed_send_counts_send_fail_and_not_tx() {
+        let v_cfg = test_config();
         let v_engine = RelayPairs::new(&v_cfg, EngineDeps::default()).unwrap();
         let v_r = v_engine.open(OpenParams::new("A", "u1")).await;
         assert_eq!(v_r["en"], true);
@@ -1694,5 +1698,36 @@ mod tests {
         let v_row = &v_engine.list(None).await[0];
         assert_eq!(v_row["socket2"]["dropped"]["send_fail"], 1);
         v_engine.shutdown().await;
+    }
+
+    /// The re-check after open() takes m_state: a re-open of an existing pair
+    /// that queued on m_state while shutdown ran must be refused — reusing
+    /// the pair would answer en:true for a pair about to close.
+    #[tokio::test]
+    async fn an_open_waiting_on_m_state_when_shutdown_starts_is_refused() {
+        let v_cfg = test_config();
+        let v_engine = RelayPairs::new(&v_cfg, EngineDeps::default()).unwrap();
+        let v_r = v_engine.open(OpenParams::new("A", "u1")).await;
+        assert_eq!(v_r["en"], true);
+
+        // hold m_state: the second open passes the first shutdown check and
+        // queues on the lock; shutdown sets its flag and queues behind it
+        let st = v_engine.m.m_state.lock().await;
+        let v_open = tokio::spawn({
+            let v_engine = v_engine.clone();
+            async move { v_engine.open(OpenParams::new("A", "u1")).await }
+        });
+        tokio::task::yield_now().await;
+        let v_down = tokio::spawn({
+            let v_engine = v_engine.clone();
+            async move { v_engine.shutdown().await }
+        });
+        tokio::task::yield_now().await;
+        drop(st);
+
+        let v_reply = v_open.await.unwrap();
+        v_down.await.unwrap();
+        assert_eq!(v_reply, json!({ "en": false, "error": "shutdown" }));
+        assert!(v_engine.list(None).await.is_empty(), "the table ends empty");
     }
 }

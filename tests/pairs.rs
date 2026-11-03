@@ -559,14 +559,18 @@ async fn a_restore_after_shutdown_restores_nothing() {
     assert!(v_second.list(None).await.is_empty());
 }
 
+/// Not a race: the spawned open only runs once shutdown has started (or
+/// finished), so the first shutdown check in open() refuses it. The queued
+/// open against a live shutdown is the unit test in src/relay_pairs.rs.
 #[tokio::test]
-async fn an_open_racing_shutdown_leaves_no_pair() {
+async fn an_open_started_after_shutdown_began_is_refused() {
     let (v_engine, _) = make_engine(json!({}), EngineDeps::default());
     let v_open = tokio::spawn({
         let v_engine = v_engine.clone();
         async move { v_engine.open(OpenParams::new("A", "u1")).await }
     });
     v_engine.shutdown().await;
-    v_open.await.unwrap();
+    let v_reply = v_open.await.unwrap();
+    assert_eq!(v_reply, json!({ "en": false, "error": "shutdown" }));
     assert!(v_engine.list(None).await.is_empty(), "no pair may survive shutdown");
 }
