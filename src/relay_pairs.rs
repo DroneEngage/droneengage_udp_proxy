@@ -17,6 +17,9 @@
 //!   recreated {account, unit, owner, reason, ready}  reason: suspend | not_ready | manual
 //!   changed   {account, unit, owner, socket1, socket2}  a restored lease got new ports;
 //!             emitted when its owner is back (owner_back)
+//!   gcs_switched {account, unit, owner, from_ip, from_port, reason}
+//!             the tofu pin moved to a new source by itself;
+//!             reason: same_ip | idle
 //!
 //! With a state store (state_file) every change to a pair's lease is saved,
 //! and restore() re-binds the saved leases on start (§2.5).
@@ -105,16 +108,25 @@ impl Verdict {
     }
 }
 
-/// The pair as seen by its policy: the peers of both sockets, and a flag the
-/// policy raises when its persisted state changed (state_file).
+/// The pair as seen by its policy: the peers of both sockets, the engine
+/// clock, a flag the policy raises when its persisted state changed
+/// (state_file), and a flag it raises when the GCS pin moved by itself
+/// (gcs_switched).
 pub struct PolicyCtx<'a> {
     m_peers: &'a mut [Option<SocketAddr>; 2],
+    m_now_ms: i64,
     m_changed: bool,
+    m_gcs_switch: Option<String>,
 }
 
 impl<'a> PolicyCtx<'a> {
-    pub fn new(p_peers: &'a mut [Option<SocketAddr>; 2]) -> Self {
-        PolicyCtx { m_peers: p_peers, m_changed: false }
+    pub fn new(p_peers: &'a mut [Option<SocketAddr>; 2], p_now_ms: i64) -> Self {
+        PolicyCtx { m_peers: p_peers, m_now_ms: p_now_ms, m_changed: false, m_gcs_switch: None }
+    }
+
+    /// Engine milliseconds (the Clock given to RelayPairs::new).
+    pub fn now_ms(&self) -> i64 {
+        self.m_now_ms
     }
 
     /// p_side: SIDE_UNIT (socket1) or SIDE_GCS (socket2)
@@ -132,6 +144,16 @@ impl<'a> PolicyCtx<'a> {
 
     pub fn changed(&self) -> bool {
         self.m_changed
+    }
+
+    /// The policy moved the GCS pin on its own (not peer_reset): the engine
+    /// emits gcs_switched with this reason and the datagram's source.
+    pub fn notify_gcs_switch(&mut self, p_reason: &str) {
+        self.m_gcs_switch = Some(p_reason.to_string());
+    }
+
+    pub fn gcs_switch(&self) -> Option<&str> {
+        self.m_gcs_switch.as_deref()
     }
 }
 
@@ -187,6 +209,7 @@ pub enum PairEvent {
     Closed { account: Value, unit: Value, owner: Option<String>, reason: String },
     Recreated { account: Value, unit: Value, owner: Option<String>, reason: String, ready: bool },
     Changed { account: Value, unit: Value, owner: Option<String>, socket1: Value, socket2: Value },
+    GcsSwitched { account: Value, unit: Value, owner: Option<String>, from_ip: String, from_port: u16, reason: String },
 }
 
 impl PairEvent {
@@ -195,6 +218,7 @@ impl PairEvent {
             PairEvent::Closed { .. } => "closed",
             PairEvent::Recreated { .. } => "recreated",
             PairEvent::Changed { .. } => "changed",
+            PairEvent::GcsSwitched { .. } => "gcs_switched",
         }
     }
 
@@ -203,7 +227,8 @@ impl PairEvent {
         let (account, unit, owner) = match self {
             PairEvent::Closed { account, unit, owner, .. }
             | PairEvent::Recreated { account, unit, owner, .. }
-            | PairEvent::Changed { account, unit, owner, .. } => (account, unit, owner),
+            | PairEvent::Changed { account, unit, owner, .. }
+            | PairEvent::GcsSwitched { account, unit, owner, .. } => (account, unit, owner),
         };
         m.insert("account".into(), account.clone());
         m.insert("unit".into(), unit.clone());
@@ -221,6 +246,11 @@ impl PairEvent {
             PairEvent::Changed { socket1, socket2, .. } => {
                 m.insert("socket1".into(), socket1.clone());
                 m.insert("socket2".into(), socket2.clone());
+            }
+            PairEvent::GcsSwitched { from_ip, from_port, reason, .. } => {
+                m.insert("from_ip".into(), json!(from_ip));
+                m.insert("from_port".into(), json!(from_port));
+                m.insert("reason".into(), json!(reason));
             }
         }
         Value::Object(m)
@@ -569,9 +599,11 @@ impl RelayPairs {
                 .then(|| StateStore::new(p_config.resolve(&p_config.state_file), Some(v_log.clone())))
         });
         let v_policy_name = p_config.gcs_peer_policy.clone();
+        let v_gcs_idle_release_ms = (p_config.gcs_idle_release_s * 1000.0) as i64;
         let v_hook_factory = p_deps.hook_factory.unwrap_or_else(|| {
             Arc::new(move |_info: &HookInfo, p_opts: &Value| {
-                Box::new(GcsPolicy::new(p_opts, v_policy_name.as_deref())) as Box<dyn PairPolicy>
+                Box::new(GcsPolicy::new(p_opts, v_policy_name.as_deref(), v_gcs_idle_release_ms))
+                    as Box<dyn PairPolicy>
             })
         });
         let v_announce_host =
@@ -773,7 +805,7 @@ impl RelayPairs {
         };
         let (v_changed, v_applied) = {
             let sh = &mut *shared_lock(&v_pair);
-            let mut v_ctx = PolicyCtx::new(&mut sh.m_peers);
+            let mut v_ctx = PolicyCtx::new(&mut sh.m_peers, self.now());
             let v_applied = sh.m_policy.allow(p_ips, &mut v_ctx);
             (v_ctx.changed(), v_applied)
         };
@@ -791,7 +823,7 @@ impl RelayPairs {
         };
         let (v_changed, v_applied) = {
             let sh = &mut *shared_lock(&v_pair);
-            let mut v_ctx = PolicyCtx::new(&mut sh.m_peers);
+            let mut v_ctx = PolicyCtx::new(&mut sh.m_peers, self.now());
             let v_applied = sh.m_policy.reset(p_side, &mut v_ctx);
             (v_ctx.changed(), v_applied)
         };
@@ -975,7 +1007,7 @@ impl RelayPairs {
                 let v_now = self.now();
                 {
                     let sh = &mut *shared_lock(&v_pair);
-                    let mut v_ctx = PolicyCtx::new(&mut sh.m_peers);
+                    let mut v_ctx = PolicyCtx::new(&mut sh.m_peers, v_now);
                     sh.m_policy.reopen(v_opts, &mut v_ctx);
                     if p_params.owner.is_some() {
                         sh.m_owner = p_params.owner.clone();
@@ -1075,7 +1107,7 @@ impl RelayPairs {
         });
         if let Some(v_state) = v_lease.get("policy").filter(|p| p.is_object()) {
             let sh = &mut *shared_lock(&v_pair);
-            let mut v_ctx = PolicyCtx::new(&mut sh.m_peers);
+            let mut v_ctx = PolicyCtx::new(&mut sh.m_peers, v_now);
             sh.m_policy.import(v_state, &mut v_ctx);
         }
         let v_ok1 = self.attach_socket(&v_pair, 0, p_bound1.m_sock);
@@ -1377,7 +1409,7 @@ impl RelayPairs {
     /// close) drops instead of forwarding through a replaced socket or peer.
     fn on_datagram(&self, p_pair: &Arc<Pair>, p_idx: usize, p_gen: u64, p_buf: &[u8], p_from: SocketAddr) {
         let v_now = self.now();
-        let v_changed = {
+        let (v_changed, v_switch) = {
             let sh = &mut *shared_lock(p_pair);
             if sh.m_closed || sh.m_sides[p_idx].m_gen != p_gen {
                 return;
@@ -1394,9 +1426,10 @@ impl RelayPairs {
                 v_side.m_last_access = v_now;
             }
 
-            let mut v_ctx = PolicyCtx::new(&mut sh.m_peers);
+            let mut v_ctx = PolicyCtx::new(&mut sh.m_peers, v_now);
             let v_verdict = sh.m_policy.hook(p_idx as u8 + 1, p_from, p_buf, &mut v_ctx);
             let v_changed = v_ctx.changed();
+            let v_switch = v_ctx.gcs_switch().map(str::to_string);
             drop(v_ctx);
 
             let v_reject = match v_verdict {
@@ -1429,10 +1462,20 @@ impl RelayPairs {
             if let Some(r) = v_reject {
                 sh.reject(&r);
             }
-            v_changed
+            (v_changed, v_switch.map(|r| (r, sh.m_owner.clone())))
         };
         if v_changed {
             self.persist_needed();
+        }
+        if let Some((v_reason, v_owner)) = v_switch {
+            self.emit(&PairEvent::GcsSwitched {
+                account: p_pair.m_account.clone(),
+                unit: p_pair.m_unit.clone(),
+                owner: v_owner,
+                from_ip: p_from.ip().to_string(),
+                from_port: p_from.port(),
+                reason: v_reason,
+            });
         }
     }
 
@@ -1481,7 +1524,7 @@ impl RelayPairs {
         };
         // describe() only reads the peers; it gets a scratch copy
         let mut v_peers = sh.m_peers;
-        let v_pinned = sh.m_policy.describe(&PolicyCtx::new(&mut v_peers));
+        let v_pinned = sh.m_policy.describe(&PolicyCtx::new(&mut v_peers, self.now()));
         let mut m = Map::new();
         m.insert("account".into(), p_pair.m_account.clone());
         if let Some(g) = &sh.m_group {

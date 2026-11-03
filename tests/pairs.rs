@@ -442,7 +442,9 @@ async fn datagrams_racing_recreate_never_forward_through_a_stale_peer() {
     // source is gcs_unpinned
     v_gcs.send(v_s2, "gcs-again").await;
     assert!(v_drone.got("gcs-again", 2000).await);
-    let v_gcs2 = Udp::local().await;
+    // a different IP is unpinned (a source on the pinned IP's other port
+    // would legitimately take the lock instead)
+    let v_gcs2 = Udp::bind("127.0.0.2").await;
     v_gcs2.send(v_s2, "not-the-pin").await;
     assert!(wait_for(|| async { rejected(&v_engine, "gcs_unpinned").await >= 1 }, 2000).await);
     assert!(!v_drone.has("not-the-pin"), "unpinned source forwarded to the drone");
@@ -573,4 +575,179 @@ async fn an_open_started_after_shutdown_began_is_refused() {
     let v_reply = v_open.await.unwrap();
     assert_eq!(v_reply, json!({ "en": false, "error": "shutdown" }));
     assert!(v_engine.list(None).await.is_empty(), "no pair may survive shutdown");
+}
+
+// ----------------------------------------------------------------------
+// GL-0105: TOFU idle release — 127.0.0.1 is the pin, 127.0.0.2 the stranger
+// ----------------------------------------------------------------------
+
+/// Collects gcs_switched events as json.
+fn switched_json(p_events: &Arc<Mutex<Vec<PairEvent>>>) -> Vec<Value> {
+    p_events
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|e| matches!(e, PairEvent::GcsSwitched { .. }))
+        .map(|e| e.to_json())
+        .collect()
+}
+
+/// A different IP inside gcs_idle_release_s of the last GCS datagram is
+/// still gcs_unpinned and moves nothing.
+#[tokio::test]
+async fn tofu_a_stranger_is_dropped_while_the_pinned_gcs_was_heard_inside_gcs_idle_release_s() {
+    let v_clock = FakeClock::new();
+    let (v_engine, _) = make_engine(
+        json!({ "gcs_peer_policy": "tofu", "gcs_idle_release_s": 30 }),
+        EngineDeps { now: Some(v_clock.clock()), ..Default::default() },
+    );
+    let v_events = record(&v_engine);
+    let v_r = v_engine.open(OpenParams::new("A", "u1").owner("S1")).await;
+    let v_s2 = port_of(&v_r, "socket2");
+    let v_gcs = Udp::bind("127.0.0.1").await;
+    v_gcs.send(v_s2, "pin").await;
+    assert!(wait_for(|| async { row(&v_engine, "u1").await["pinned"]["gcs"]["port"] == v_gcs.port() }, 2000).await);
+
+    v_clock.advance(29_000);
+    let v_stranger = Udp::bind("127.0.0.2").await;
+    v_stranger.send(v_s2, "stranger").await;
+    assert!(wait_for(|| async { rejected(&v_engine, "gcs_unpinned").await == 1 }, 2000).await);
+    assert_eq!(row(&v_engine, "u1").await["pinned"]["gcs"]["port"], v_gcs.port(), "pin kept inside the window");
+    assert!(switched_json(&v_events).is_empty(), "no switch inside the window");
+
+    // a datagram from the pin itself refreshes the window
+    v_gcs.send(v_s2, "still-here").await;
+    assert!(wait_for(|| async { row(&v_engine, "u1").await["socket2"]["rx"]["pkts"] == 2 }, 2000).await);
+    v_clock.advance(29_000);
+    v_stranger.send(v_s2, "stranger-again").await;
+    assert!(wait_for(|| async { rejected(&v_engine, "gcs_unpinned").await == 2 }, 2000).await);
+    assert_eq!(row(&v_engine, "u1").await["pinned"]["gcs"]["port"], v_gcs.port(), "the refresh held the lock");
+    v_engine.shutdown().await;
+}
+
+/// After gcs_idle_release_s of GCS silence the next source takes the lock
+/// (reason idle); drone-side traffic meanwhile does not count as GCS
+/// activity and cannot keep the pin fresh.
+#[tokio::test]
+async fn tofu_after_gcs_idle_release_s_a_new_source_takes_the_lock_while_the_drone_keeps_sending() {
+    let v_clock = FakeClock::new();
+    let (v_engine, _) = make_engine(
+        json!({ "gcs_peer_policy": "tofu", "gcs_idle_release_s": 30 }),
+        EngineDeps { now: Some(v_clock.clock()), ..Default::default() },
+    );
+    let v_events = record(&v_engine);
+    let v_r = v_engine.open(OpenParams::new("A", "u1").owner("S1")).await;
+    let (v_s1, v_s2) = (port_of(&v_r, "socket1"), port_of(&v_r, "socket2"));
+    let v_gcs = Udp::bind("127.0.0.1").await;
+    let v_drone = Udp::local().await;
+    learn_peers(&v_engine, &v_r, &v_drone, &v_gcs).await;
+
+    // the drone keeps talking the whole time; only the GCS is silent
+    v_clock.advance(15_000);
+    v_drone.send(v_s1, "telemetry-1").await;
+    v_clock.advance(16_000);
+    v_drone.send(v_s1, "telemetry-2").await;
+    assert!(v_gcs.got("telemetry-2", 2000).await);
+
+    let v_stranger = Udp::bind("127.0.0.2").await;
+    v_stranger.send(v_s2, "takeover").await;
+    assert!(v_drone.got("takeover", 2000).await, "the new source forwards to the drone");
+    assert_eq!(
+        switched_json(&v_events),
+        [json!({
+            "account": "A",
+            "unit": "u1",
+            "owner": "S1",
+            "from_ip": "127.0.0.2",
+            "from_port": v_stranger.port(),
+            "reason": "idle"
+        })]
+    );
+    // telemetry now goes to the new source only
+    v_drone.send(v_s1, "telemetry-3").await;
+    assert!(v_stranger.got("telemetry-3", 2000).await);
+    sleep_ms(50).await;
+    assert!(!v_gcs.has("telemetry-3"), "the old pin lost the telemetry");
+    v_engine.shutdown().await;
+}
+
+/// The same-IP return does not wait for the idle window: a fresh source on
+/// the pinned IP moves the lock at once, even right after the pin was heard.
+#[tokio::test]
+async fn tofu_a_same_ip_return_moves_the_lock_immediately_with_reason_same_ip() {
+    let v_clock = FakeClock::new();
+    let (v_engine, _) = make_engine(
+        json!({ "gcs_peer_policy": "tofu", "gcs_idle_release_s": 30 }),
+        EngineDeps { now: Some(v_clock.clock()), ..Default::default() },
+    );
+    let v_events = record(&v_engine);
+    let v_r = v_engine.open(OpenParams::new("A", "u1").owner("S1")).await;
+    let v_s2 = port_of(&v_r, "socket2");
+    let v_gcs = Udp::bind("127.0.0.1").await;
+    v_gcs.send(v_s2, "pin").await;
+    assert!(wait_for(|| async { row(&v_engine, "u1").await["pinned"]["gcs"]["port"] == v_gcs.port() }, 2000).await);
+
+    v_clock.advance(1_000); // far inside the idle window
+    let v_returned = Udp::bind("127.0.0.1").await;
+    v_returned.send(v_s2, "qgc-restarted").await;
+    assert!(
+        wait_for(|| async { row(&v_engine, "u1").await["pinned"]["gcs"]["port"] == v_returned.port() }, 2000).await,
+        "same IP on a new port takes the lock at once"
+    );
+    assert_eq!(
+        switched_json(&v_events),
+        [json!({
+            "account": "A",
+            "unit": "u1",
+            "owner": "S1",
+            "from_ip": "127.0.0.1",
+            "from_port": v_returned.port(),
+            "reason": "same_ip"
+        })]
+    );
+    v_engine.shutdown().await;
+}
+
+/// A restart keeps the pin but starts the idle clock fresh: a stranger that
+/// arrives right after the restore is still gcs_unpinned, and can take the
+/// lock only once gcs_idle_release_s of silence has passed.
+#[tokio::test]
+async fn tofu_a_restored_pin_drops_a_stranger_until_gcs_idle_release_s_has_passed() {
+    let v_clock = FakeClock::new();
+    let v_dir = tempfile::tempdir().unwrap();
+    let v_file = v_dir.path().join("leases.json");
+    let v_cfg = engine_config(json!({ "gcs_peer_policy": "tofu", "gcs_idle_release_s": 30 }));
+    let fn_deps = || EngineDeps {
+        now: Some(v_clock.clock()),
+        state_store: Some(droneengage_udp_proxy::state_store::StateStore::new(&v_file, None)),
+        ..Default::default()
+    };
+    let v_first = RelayPairs::new(&v_cfg, fn_deps()).unwrap();
+    let v_r = v_first.open(OpenParams::new("A", "u1").owner("S1")).await;
+    let v_s2 = port_of(&v_r, "socket2");
+    let v_gcs = Udp::bind("127.0.0.1").await;
+    v_gcs.send(v_s2, "pin").await;
+    assert!(wait_for(|| async { row(&v_first, "u1").await["pinned"]["gcs"]["port"] == v_gcs.port() }, 2000).await);
+    v_clock.advance(60_000); // well past the idle window before the restart
+    v_first.shutdown().await;
+
+    let v_second = RelayPairs::new(&v_cfg, fn_deps()).unwrap();
+    let v_events = record(&v_second);
+    let v_res = v_second.restore().await;
+    assert_eq!(v_res.restored, 1);
+    assert_eq!(row(&v_second, "u1").await["pinned"]["gcs"]["port"], v_gcs.port(), "pin restored");
+
+    // straight after the restart the lock does not count as idle
+    let v_stranger = Udp::bind("127.0.0.2").await;
+    v_stranger.send(v_s2, "too-early").await;
+    assert!(wait_for(|| async { rejected(&v_second, "gcs_unpinned").await == 1 }, 2000).await);
+    assert_eq!(row(&v_second, "u1").await["pinned"]["gcs"]["port"], v_gcs.port());
+    assert!(switched_json(&v_events).is_empty());
+
+    v_clock.advance(30_000);
+    v_stranger.send(v_s2, "late-enough").await;
+    assert!(wait_for(|| async { row(&v_second, "u1").await["pinned"]["gcs"]["ip"] == "127.0.0.2" }, 2000).await);
+    assert_eq!(switched_json(&v_events).len(), 1);
+    assert_eq!(switched_json(&v_events)[0]["reason"], "idle");
+    v_second.shutdown().await;
 }

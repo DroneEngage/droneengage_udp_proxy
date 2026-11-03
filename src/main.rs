@@ -165,6 +165,14 @@ async fn main() {
             ready
         )),
         PairEvent::Changed { .. } => {}
+        PairEvent::GcsSwitched { account, unit, from_ip, from_port, reason, .. } => v_log(&format!(
+            "gcs lock of {}/{} switched to {}:{} reason {}",
+            js_to_string(account),
+            js_to_string(unit),
+            from_ip,
+            from_port,
+            reason
+        )),
     });
 
     if v_config.allow_fake_ssl {

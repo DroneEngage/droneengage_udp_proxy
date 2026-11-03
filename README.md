@@ -82,12 +82,29 @@ socket2 only accepts the GCS that `gcs_peer_policy` allows.
 |---|---|---|
 | `open` | every source; the last sender gets the telemetry (today's built-in proxy) | — |
 | `allowlist` | sources whose IP is in the pair's allowlist (`open.gcs_ips`, `peer_allow`) | `gcs_not_allowed` |
-| `tofu` | the first source (ip:port) only, until `peer_reset {side:'gcs'}` | `gcs_unpinned` |
+| `tofu` | the first source (ip:port) only, until `peer_reset {side:'gcs'}` — plus the two automatic moves below | `gcs_unpinned` |
 | `allowlist_then_tofu` (default when unset) | `allowlist` once the allowlist has entries, `tofu` before that | either |
 
 Dropped datagrams don't change socket2's peer, so an attacker can't redirect
 the telemetry either. `list` rows show the state in
 `pinned.gcs = {policy, mode, ip?, port?, allowlist?}`.
+
+In `tofu` the pin also moves without an operator, because UDP cannot detect
+a disconnect (a QGC restart changes only the source port, and a dead GCS
+goes silent):
+
+- **Same-IP return:** a source with the pinned IP on a new port takes the
+  lock at once — that is QGC restarting, not an attacker.
+- **Idle release:** the relay remembers when the pinned GCS last sent a
+  datagram. After `gcs_idle_release_s` (default 30 s, `0` disables) of
+  silence the next source takes the lock. Only traffic *from the GCS*
+  counts — the unit's telemetry does not keep the pin alive.
+
+Either move pushes `gcs_switched` with the new source and the reason
+(`same_ip` or `idle`), so the owner learns where the lock went. Pins are
+kept in the state file across restarts, but the idle clock is not: a
+restored pin counts as heard at the restart, so a restart can never make a
+lock look idle.
 
 ### Unit token (socket1)
 
@@ -181,6 +198,7 @@ closes the connection with code 1008.
 |---|---|
 | `closed` | `{account, unit, owner, reason}`, where `reason` is `idle`, `recreate_failed`, `admin_close` or `owner_lost` |
 | `changed` | `{account, unit, owner, socket1, socket2}`, for when a pair's ports change (TASK-56) |
+| `gcs_switched` | `{account, unit, owner, from_ip, from_port, reason}` — the tofu pin moved by itself to `from_ip:from_port`; `reason` is `same_ip` or `idle` |
 
 Pushes go to every authenticated peer and carry `owner`. Each comm server
 acts on its own pairs.
@@ -240,6 +258,7 @@ checkout root, so the shipped `./...` paths work as before.
 | `owner_grace_s` | `120` | how long an owner's pairs keep forwarding after its control link drops |
 | `state_file` | `""` | lease file (e.g. `./data/leases.json`, relative to the working directory); empty = in-memory only |
 | `gcs_peer_policy` | `"open"` in the shipped file; `allowlist_then_tofu` when unset | GCS-side pinning, see above |
+| `gcs_idle_release_s` | `30` | GCS silence after which a tofu pin is released to the next source; `0` = never |
 | `require_unit_token` | `false` | `true`: refuse units that don't advertise `cap: ["tk"]` (`token_required`) |
 | `max_pps_per_socket`, `max_bps_per_socket` | `2000`, `4000000` | inbound rate limits per socket, 0 = off |
 | `ignoreLog`, `log_directory`, `debug_logging`, `dashboard_enable` | `false`, `"./logs/"`, `false`, `false` | logging / dashboard |

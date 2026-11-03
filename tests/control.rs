@@ -536,12 +536,16 @@ async fn tofu_first_sender_pins_others_dropped_until_peer_reset_then_the_next_so
 
     assert!(v_env.reaches_drone(&v_first, "first").await);
     assert!(!v_env.reaches_drone(&v_second, "second").await);
-    assert!(!v_env.reaches_drone(&v_samehost, "samehost").await);
+    assert_eq!(v_env.rejected("gcs_unpinned").await, 1);
+    // a source with the pinned IP on a new port takes the lock at once
+    // (QGC restarted), while a different IP is dropped until peer_reset
+    assert!(v_env.reaches_drone(&v_samehost, "samehost").await);
+    assert!(!v_env.reaches_drone(&v_second, "second-again").await);
     assert_eq!(v_env.rejected("gcs_unpinned").await, 2);
-    assert_eq!(v_env.telemetry_to(&[&v_first, &v_second], "hb-1").await, [true, false]);
+    assert_eq!(v_env.telemetry_to(&[&v_first, &v_samehost], "hb-1").await, [false, true]);
     assert_eq!(
         v_env.row().await["pinned"]["gcs"],
-        json!({ "policy": "tofu", "mode": "tofu", "ip": "127.0.0.1", "port": v_first.port() })
+        json!({ "policy": "tofu", "mode": "tofu", "ip": "127.0.0.1", "port": v_samehost.port() })
     );
 
     let v_reset = v_env.x.request("peer_reset", json!({ "account": "A", "unit": "u1", "side": "gcs" })).await.unwrap();
@@ -549,14 +553,71 @@ async fn tofu_first_sender_pins_others_dropped_until_peer_reset_then_the_next_so
     assert!(v_env.row().await["pinned"]["gcs"].get("ip").is_none());
 
     assert!(v_env.reaches_drone(&v_second, "second-after-reset").await);
-    assert!(!v_env.reaches_drone(&v_first, "first-after-reset").await);
-    assert_eq!(v_env.telemetry_to(&[&v_first, &v_second], "hb-2").await, [false, true]);
+    assert!(!v_env.reaches_drone(&v_samehost, "samehost-after-reset").await);
+    assert_eq!(v_env.telemetry_to(&[&v_samehost, &v_second], "hb-2").await, [false, true]);
     assert_eq!(v_env.row().await["pinned"]["gcs"]["ip"], "127.0.0.2");
 
     assert_eq!(
         v_env.x.request("peer_reset", json!({ "account": "A", "unit": "u1", "side": "x" })).await.unwrap()["error"],
         "bad_request"
     );
+    v_env.stop().await;
+}
+
+/// GL-0105: the same-IP return pushes gcs_switched to every peer with the
+/// new source and reason same_ip.
+#[tokio::test]
+async fn tofu_a_same_ip_source_on_a_new_port_takes_the_lock_and_pushes_gcs_switched() {
+    let v_env = Env::setup("tofu", json!({})).await;
+    let v_first = Udp::bind("127.0.0.1").await;
+    let v_returned = Udp::bind("127.0.0.1").await;
+
+    assert!(v_env.reaches_drone(&v_first, "first").await);
+    assert!(v_env.reaches_drone(&v_returned, "returned").await);
+    assert_eq!(v_env.telemetry_to(&[&v_first, &v_returned], "hb-1").await, [false, true]);
+    assert_eq!(v_env.row().await["pinned"]["gcs"]["port"], v_returned.port());
+
+    assert!(
+        wait_for(|| async { v_env.x.pushes().iter().any(|m| m["mt"] == "gcs_switched") }, 2000).await,
+        "gcs_switched pushed"
+    );
+    let v_pushes = v_env.x.pushes();
+    let v_ms = v_pushes.iter().find(|m| m["mt"] == "gcs_switched").unwrap()["ms"].clone();
+    assert_eq!(
+        v_ms,
+        json!({
+            "account": "A",
+            "unit": "u1",
+            "owner": "X",
+            "from_ip": "127.0.0.1",
+            "from_port": v_returned.port(),
+            "reason": "same_ip"
+        })
+    );
+    v_env.stop().await;
+}
+
+/// GL-0105: only the tofu mode moves the pin by itself — open and allowlist
+/// behave exactly as before and never emit gcs_switched.
+#[tokio::test]
+async fn open_and_allowlist_modes_never_push_gcs_switched() {
+    let v_env = Env::setup("open", json!({})).await;
+    let v_a = Udp::bind("127.0.0.1").await;
+    let v_b = Udp::bind("127.0.0.1").await;
+    assert!(v_env.reaches_drone(&v_a, "a").await);
+    // open keeps its last-sender behaviour, silently
+    assert!(v_env.reaches_drone(&v_b, "b").await);
+    assert_eq!(v_env.telemetry_to(&[&v_a, &v_b], "hb").await, [false, true]);
+    sleep_ms(100).await;
+    assert!(!v_env.x.pushes().iter().any(|m| m["mt"] == "gcs_switched"), "open pushed gcs_switched");
+    v_env.stop().await;
+
+    let v_env = Env::setup("allowlist", json!({ "gcs_ips": ["127.0.0.1"] })).await;
+    assert!(v_env.reaches_drone(&v_a, "a").await);
+    assert!(v_env.reaches_drone(&v_b, "b").await);
+    assert_eq!(v_env.telemetry_to(&[&v_a, &v_b], "hb").await, [false, true]);
+    sleep_ms(100).await;
+    assert!(!v_env.x.pushes().iter().any(|m| m["mt"] == "gcs_switched"), "allowlist pushed gcs_switched");
     v_env.stop().await;
 }
 

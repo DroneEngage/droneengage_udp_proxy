@@ -10,7 +10,8 @@
 //!
 //! Requests: open, close, unit_offline, unit_online, sync, block, list, stats,
 //!           peer_allow, peer_reset.
-//! Pushes:   closed {account, unit, owner, reason}, changed {account, unit, owner, socket1, socket2}.
+//! Pushes:   closed {account, unit, owner, reason}, changed {account, unit, owner, socket1, socket2},
+//!           gcs_switched {account, unit, owner, from_ip, from_port, reason}.
 //!
 //! Ownership (§2.4): the authenticated peer's server_id owns the pairs it
 //! opens. Only the owner may close / unit_offline / unit_online / sync /
@@ -144,7 +145,7 @@ impl ControlServer {
         });
         let v_weak: Weak<Ctl> = Arc::downgrade(&v_ctl);
         let v_listener_id = p_pairs.on(move |p_ev| {
-            if matches!(p_ev, PairEvent::Closed { .. } | PairEvent::Changed { .. }) {
+            if matches!(p_ev, PairEvent::Closed { .. } | PairEvent::Changed { .. } | PairEvent::GcsSwitched { .. }) {
                 if let Some(v_ctl) = v_weak.upgrade() {
                     v_ctl.broadcast(p_ev.name(), p_ev.to_json());
                 }

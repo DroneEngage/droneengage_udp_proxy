@@ -156,6 +156,9 @@ pub struct Config {
 
     pub require_unit_token: bool,
     pub gcs_peer_policy: Option<String>,
+    /// seconds of GCS silence after which the tofu pin can move to a new
+    /// source; 0 = never released
+    pub gcs_idle_release_s: f64,
     pub max_pps_per_socket: f64,
     pub max_bps_per_socket: f64,
 
@@ -213,6 +216,7 @@ impl Config {
             },
             require_unit_token: is_true(g("require_unit_token")),
             gcs_peer_policy: opt_string(g("gcs_peer_policy")),
+            gcs_idle_release_s: js_number_or(g("gcs_idle_release_s"), 30.0),
             max_pps_per_socket: js_number_or(g("max_pps_per_socket"), 0.0),
             max_bps_per_socket: js_number_or(g("max_bps_per_socket"), 0.0),
             ignore_log: is_true(g("ignoreLog")),

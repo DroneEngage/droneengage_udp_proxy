@@ -7,7 +7,12 @@
 //!                        peer_allow) reach the drone; others are dropped
 //!                        as gcs_not_allowed
 //!   tofu                 the first source (ip:port) pins socket2; others are
-//!                        dropped as gcs_unpinned until peer_reset
+//!                        dropped as gcs_unpinned until peer_reset. The pin
+//!                        also moves by itself: a source with the pinned IP
+//!                        and a new port takes it at once (reason same_ip),
+//!                        and after gcs_idle_release_s of GCS silence the
+//!                        next source takes it (reason idle). Both push
+//!                        gcs_switched and set the heard-now clock.
 //!   allowlist_then_tofu  allowlist when it has entries, tofu otherwise (default)
 //!
 //! Unit side (socket1): when `open` advertises cap ['tk'], the pair gets a
@@ -39,6 +44,10 @@ pub const DEFAULT_POLICY: &str = POLICY_ALLOWLIST_THEN_TOFU;
 
 pub const DROP_NOT_ALLOWED: &str = "gcs_not_allowed";
 pub const DROP_UNPINNED: &str = "gcs_unpinned";
+/// gcs_switched reasons: the pinned GCS restarted on a new port / was silent
+/// for gcs_idle_release_s
+pub const SWITCH_SAME_IP: &str = "same_ip";
+pub const SWITCH_IDLE: &str = "idle";
 pub const DROP_UNIT_UNPINNED: &str = "unit_unpinned";
 pub const DROP_UNIT_BAD_HELLO: &str = "unit_bad_hello";
 
@@ -111,6 +120,12 @@ pub struct GcsPolicy {
     m_allowlist: Vec<String>,
     /// gcs tofu pin
     m_pin: Option<SocketAddr>,
+    /// gcs_idle_release_s in ms; <= 0: the pin never idles out
+    m_gcs_idle_release_ms: i64,
+    /// engine ms of the last datagram from the pinned GCS (GCS traffic only —
+    /// unit-side datagrams never keep a pin alive). Not persisted: after an
+    /// import the pin counts as heard just now.
+    m_gcs_last_heard_ms: i64,
     /// set when the unit advertised cap 'tk'
     m_token: Option<[u8; TOKEN_BYTES]>,
     /// source of the last valid hello
@@ -120,11 +135,14 @@ pub struct GcsPolicy {
 impl GcsPolicy {
     /// @param p_opts   the open request's ms (gcs_ips seeds the allowlist)
     /// @param p_policy gcs_peer_policy from the configuration
-    pub fn new(p_opts: &Value, p_policy: Option<&str>) -> GcsPolicy {
+    /// @param p_gcs_idle_release_ms gcs_idle_release_s in ms
+    pub fn new(p_opts: &Value, p_policy: Option<&str>, p_gcs_idle_release_ms: i64) -> GcsPolicy {
         let mut v_policy = GcsPolicy {
             m_policy: policy_name(p_policy),
             m_allowlist: Vec::new(),
             m_pin: None,
+            m_gcs_idle_release_ms: p_gcs_idle_release_ms,
+            m_gcs_last_heard_ms: 0,
             m_token: None,
             m_unit_pin: None,
         };
@@ -206,10 +224,32 @@ impl PairPolicy for GcsPolicy {
                 match self.m_pin {
                     None => {
                         self.m_pin = Some(p_from);
+                        self.m_gcs_last_heard_ms = p_ctx.now_ms();
                         p_ctx.notify_change();
                     }
-                    Some(v_pin) if v_pin != p_from => return Verdict::drop(DROP_UNPINNED),
-                    Some(_) => {}
+                    Some(v_pin) if v_pin != p_from => {
+                        let v_reason = if v_pin.ip() == p_from.ip() {
+                            // QGC restarted: the pinned IP with a new port
+                            // takes the lock at once
+                            Some(SWITCH_SAME_IP)
+                        } else if self.m_gcs_idle_release_ms > 0
+                            && p_ctx.now_ms() - self.m_gcs_last_heard_ms >= self.m_gcs_idle_release_ms
+                        {
+                            Some(SWITCH_IDLE)
+                        } else {
+                            None
+                        };
+                        match v_reason {
+                            Some(v_reason) => {
+                                self.m_pin = Some(p_from);
+                                self.m_gcs_last_heard_ms = p_ctx.now_ms();
+                                p_ctx.notify_change();
+                                p_ctx.notify_gcs_switch(v_reason);
+                            }
+                            None => return Verdict::drop(DROP_UNPINNED),
+                        }
+                    }
+                    Some(_) => self.m_gcs_last_heard_ms = p_ctx.now_ms(),
                 }
                 p_ctx.set_peer(p_side, Some(p_from));
                 Verdict::Forward
@@ -303,6 +343,9 @@ impl PairPolicy for GcsPolicy {
         // learned without a pin (open/allowlist) come back with the next datagram.
         if self.m_pin.is_some() {
             p_ctx.set_peer(SIDE_GCS, self.m_pin);
+            // the idle clock is not persisted: a restored pin counts as
+            // heard just now, so a restart can never make a lock look idle
+            self.m_gcs_last_heard_ms = p_ctx.now_ms();
         }
         if self.m_unit_pin.is_some() && self.m_token.is_some() {
             p_ctx.set_peer(SIDE_UNIT, self.m_unit_pin);
@@ -354,10 +397,10 @@ mod tests {
 
     #[test]
     fn token_hello_pins_and_bad_hello_drops() {
-        let mut p = GcsPolicy::new(&json!({ "cap": ["tk"] }), Some("open"));
+        let mut p = GcsPolicy::new(&json!({ "cap": ["tk"] }), Some("open"), 30_000);
         let tk = p.m_token.unwrap();
         let mut peers = [None, None];
-        let mut ctx = PolicyCtx::new(&mut peers);
+        let mut ctx = PolicyCtx::new(&mut peers, 1_000);
         assert_eq!(p.hook(SIDE_UNIT, addr("1.1.1.1:5"), b"\xfdmav", &mut ctx), Verdict::drop(DROP_UNIT_UNPINNED));
         let mut hello = HELLO_MAGIC.to_vec();
         hello.extend_from_slice(&tk);
@@ -368,9 +411,9 @@ mod tests {
         assert_eq!(p.reply()["tk"].as_str().unwrap().len(), 22);
 
         let exported = p.export();
-        let mut q = GcsPolicy::new(&json!({}), Some("open"));
+        let mut q = GcsPolicy::new(&json!({}), Some("open"), 30_000);
         let mut peers2 = [None, None];
-        let mut ctx2 = PolicyCtx::new(&mut peers2);
+        let mut ctx2 = PolicyCtx::new(&mut peers2, 1_000);
         q.import(&exported, &mut ctx2);
         assert_eq!(q.m_token, Some(tk));
         assert_eq!(ctx2.get_peer(SIDE_UNIT), Some(addr("1.1.1.1:5")));
