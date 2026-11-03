@@ -528,7 +528,7 @@ impl PairPolicy for GcsPolicy {
             if let Some(v_att) = &self.m_gcs_attempt {
                 v_gcs.insert(
                     "attempt".into(),
-                    json!({ "ip": v_att.src.ip().to_string(), "port": v_att.src.port(), "others": v_att.others }),
+                    json!({ "ip": v_att.src.ip().to_string(), "port": v_att.src.port(), "others": v_att.others, "until_ms": v_att.since_ms + self.m_cfg.request_timeout_ms }),
                 );
             }
             if !self.m_gcs_rejects.is_empty() {
