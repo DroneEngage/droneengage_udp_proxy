@@ -621,6 +621,50 @@ async fn open_and_allowlist_modes_never_push_gcs_switched() {
     v_env.stop().await;
 }
 
+/// GL-0108: peer_change_port is an owner op; it rebinds socket2 on a new
+/// in-range port and pushes 'changed' so the owner learns the port.
+#[tokio::test]
+async fn peer_change_port_is_owner_only_rebinds_socket2_and_pushes_changed() {
+    let v_env = Env::setup("tofu", json!({})).await;
+    let v_y = connect_authed(v_env.relay.port, ClientOpts::id("Y")).await;
+
+    let v_denied =
+        v_y.request("peer_change_port", json!({ "account": "A", "unit": "u1" })).await.unwrap();
+    assert_eq!(v_denied["success"], false);
+    assert_eq!(v_denied["error"], "not_owner");
+    assert_eq!(
+        v_env.x.request("peer_change_port", json!({ "account": "A", "unit": "nope" })).await.unwrap()["error"],
+        "not_found"
+    );
+
+    let v_old = port_of(&v_env.ms, "socket2");
+    let v_ok = v_env.x.request("peer_change_port", json!({ "account": "A", "unit": "u1" })).await.unwrap();
+    assert_eq!(v_ok["ms"], json!({ "applied": true }));
+    assert!(
+        wait_for(|| async { v_env.x.pushes().iter().any(|m| m["mt"] == "changed") }, 2000).await,
+        "changed pushed"
+    );
+    let v_pushes = v_env.x.pushes();
+    let v_ms = v_pushes.iter().find(|m| m["mt"] == "changed").unwrap()["ms"].clone();
+    let v_new = v_ms["socket2"]["port"].as_u64().unwrap() as u16;
+    assert_eq!(v_ms["account"], "A");
+    assert_eq!(v_ms["unit"], "u1");
+    assert_eq!(v_ms["owner"], "X");
+    assert_ne!(v_new, v_old);
+    let (v_lo, v_hi) = range(&v_env.relay.config);
+    assert!(v_new >= v_lo && v_new <= v_hi, "new port {} inside the range", v_new);
+    assert_eq!(v_ms["socket1"]["port"], port_of(&v_env.ms, "socket1"), "socket1 keeps its port");
+
+    // the first GCS on the new port pins it and telemetry flows
+    let v_gcs = Udp::bind("127.0.0.2").await;
+    v_gcs.send(v_new, "first-come").await;
+    assert!(v_env.drone.got("first-come", 2000).await);
+    v_env.drone.send(port_of(&v_env.ms, "socket1"), "tlm").await;
+    assert!(v_gcs.got("tlm", 2000).await);
+    v_y.close().await;
+    v_env.stop().await;
+}
+
 #[tokio::test]
 async fn allowlist_then_tofu_tofu_while_the_allowlist_is_empty_allowlist_once_ips_are_added() {
     let v_env = Env::setup("allowlist_then_tofu", json!({})).await;

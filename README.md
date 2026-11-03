@@ -65,11 +65,13 @@ pairs.close(&account, &unit, None).await;       // {en:false}, emits Closed/admi
 pairs.block(&account, &unit, true).await;       // {applied}
 pairs.mark_offline(&account, &unit).await;  pairs.mark_online(&account, &unit).await;
 pairs.recreate(&account, &unit).await;          // same ports, keeps the block
+pairs.peer_change_port(&account, &unit).await;  // new random socket2 port, emits Changed
 pairs.list(None).await;  pairs.stats().await;  pairs.shutdown().await;
 pairs.on(|ev| match ev {
     PairEvent::Closed { reason, .. } => {}      // idle | recreate_failed | admin_close | owner_lost
     PairEvent::Recreated { ready, .. } => {}
     PairEvent::Changed { .. } => {}
+    PairEvent::GcsSwitched { reason, .. } => {} // same_ip | idle
 });
 ```
 
@@ -105,6 +107,12 @@ Either move pushes `gcs_switched` with the new source and the reason
 kept in the state file across restarts, but the idle clock is not: a
 restored pin counts as heard at the restart, so a restart can never make a
 lock look idle.
+
+`peer_change_port` is the operator's escape hatch when a forgotten or
+misconfigured GCS keeps sending to the port: socket2 is rebound on a new
+random port and its lock is cleared — the first source there pins. It
+stops a stray source, **not** a real scanner, which finds the new port
+inside the range soon enough.
 
 ### Unit token (socket1)
 
@@ -155,8 +163,9 @@ A stopped relay keeps the file, so the next start restores from it.
 ### Open semantics
 
 - Requested ports are honoured only when `allow_fixed_port` is on, the port
-  is inside `udp_port_range`, and it is free. Otherwise any free in-range port
-  is used.
+  is inside `udp_port_range`, and it is free. Otherwise a free in-range port
+  is picked **at random** — a moving cursor would make the next port easy to
+  guess for a stray source shaken off by `peer_change_port`.
 - Same key with compatible ports (0 or equal) reuses the existing pair,
   recreating it first if it isn't ready.
 - Different ports close the old pair and open a new one.
@@ -190,6 +199,7 @@ closes the connection with code 1008.
 | `sync` | `units: [{account, unit}]` or bare unit names | `{kept[], dropped[]}` | the owner's own pairs |
 | `peer_allow` | `account, unit, ips[]` | `{applied}`; adds IPs to the GCS allowlist | owner only |
 | `peer_reset` | `account, unit, side: 'gcs'\|'unit'` | `{applied}`; `gcs` clears the TOFU pin so the next source pins, `unit` clears the hello pin | owner only |
+| `peer_change_port` | `account, unit` | `{applied}` (`no_ports` when the range is full); rebinds socket2 on a new random free port inside `udp_port_range` and clears its lock, so a stray source that keeps sending to the old port is shaken off — the next source on the new port pins (allowlist: the next allowed source). socket1 stays put, so the drone needs no new address. A `changed` push follows, carrying the new port | owner only |
 | `block` | `account, unit, blocked` | `{applied}` | any peer |
 | `list` | `account?` | `{relay_id, pairs[]}` | any peer |
 | `stats` | — | `{relay_id, pairs, ports_free, rejected{...}}` | any peer |
@@ -197,7 +207,7 @@ closes the connection with code 1008.
 | Push | `ms` |
 |---|---|
 | `closed` | `{account, unit, owner, reason}`, where `reason` is `idle`, `recreate_failed`, `admin_close` or `owner_lost` |
-| `changed` | `{account, unit, owner, socket1, socket2}`, for when a pair's ports change (TASK-56) |
+| `changed` | `{account, unit, owner, socket1, socket2}`, for when a pair's ports change (a moved lease at restore, `peer_change_port`) |
 | `gcs_switched` | `{account, unit, owner, from_ip, from_port, reason}` — the tofu pin moved by itself to `from_ip:from_port`; `reason` is `same_ip` or `idle` |
 
 Pushes go to every authenticated peer and carry `owner`. Each comm server

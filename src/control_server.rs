@@ -9,7 +9,7 @@
 //! {mt, ms, success, rid, error?, timestamp}; pushes have no rid.
 //!
 //! Requests: open, close, unit_offline, unit_online, sync, block, list, stats,
-//!           peer_allow, peer_reset.
+//!           peer_allow, peer_reset, peer_change_port.
 //! Pushes:   closed {account, unit, owner, reason}, changed {account, unit, owner, socket1, socket2},
 //!           gcs_switched {account, unit, owner, from_ip, from_port, reason}.
 //!
@@ -59,6 +59,7 @@ const MT_LIST: &str = "list";
 const MT_STATS: &str = "stats";
 const MT_PEER_ALLOW: &str = "peer_allow";
 const MT_PEER_RESET: &str = "peer_reset";
+const MT_PEER_CHANGE_PORT: &str = "peer_change_port";
 
 const ERR_NOT_OWNER: &str = "not_owner";
 const ERR_NOT_FOUND: &str = "not_found";
@@ -402,7 +403,7 @@ impl Ctl {
         let fn_names = || is_name(v_ms.get("account")) && is_name(v_ms.get("unit"));
         match p_msg.get("mt").and_then(Value::as_str).unwrap_or("") {
             MT_OPEN => self.open(p_server_id, &v_ms).await,
-            v_mt @ (MT_CLOSE | MT_UNIT_OFFLINE | MT_UNIT_ONLINE | MT_PEER_ALLOW | MT_PEER_RESET) => {
+            v_mt @ (MT_CLOSE | MT_UNIT_OFFLINE | MT_UNIT_ONLINE | MT_PEER_ALLOW | MT_PEER_RESET | MT_PEER_CHANGE_PORT) => {
                 self.owner_op(p_server_id, &v_ms, v_mt).await
             }
             MT_SYNC => self.sync(p_server_id, &v_ms).await,
@@ -499,6 +500,7 @@ impl Ctl {
                 Some(v_side @ ("gcs" | "unit")) => (self.m_pairs.peer_reset(v_account, v_unit, v_side).await, None),
                 _ => (json!({}), Some(ERR_BAD_REQUEST)),
             },
+            MT_PEER_CHANGE_PORT => (self.m_pairs.peer_change_port(v_account, v_unit).await, None),
             MT_UNIT_OFFLINE => {
                 self.m_pairs.mark_offline(v_account, v_unit).await;
                 (json!({ "applied": true }), None)

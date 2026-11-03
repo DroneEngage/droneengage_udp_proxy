@@ -42,7 +42,7 @@
 //! of forwarded through a replaced socket or peer.
 
 use indexmap::IndexMap;
-use rand::RngCore;
+use rand::{Rng, RngCore};
 use serde_json::{json, Map, Value};
 use socket2::{Domain, Protocol, Socket, Type};
 use std::collections::{HashMap, HashSet};
@@ -475,7 +475,6 @@ struct State {
     m_pairs: IndexMap<String, Arc<Pair>>,
     /// ports owned (bound or reserved) by this engine
     m_used_ports: HashSet<u16>,
-    m_port_cursor: u16,
     /// owner -> time its control link was lost
     m_lost_owners: HashMap<Option<String>, i64>,
     /// owner -> keys whose ports moved at restore
@@ -563,6 +562,10 @@ async fn join_all(p_tasks: Vec<JoinHandle<()>>) {
     }
 }
 
+fn gcd(p_a: u64, p_b: u64) -> u64 {
+    if p_b == 0 { p_a } else { gcd(p_b, p_a % p_b) }
+}
+
 fn peer_json(p_peer: &Option<SocketAddr>) -> Value {
     match p_peer {
         Some(a) => json!({ "address": a.ip().to_string(), "port": a.port() }),
@@ -612,7 +615,6 @@ impl RelayPairs {
             m_state: Mutex::new(State {
                 m_pairs: IndexMap::new(),
                 m_used_ports: HashSet::new(),
-                m_port_cursor: v_lo,
                 m_lost_owners: HashMap::new(),
                 m_pending_changed: HashMap::new(),
                 m_reaper: None,
@@ -831,6 +833,52 @@ impl RelayPairs {
             self.persist(&st);
         }
         json!({ "applied": v_applied })
+    }
+
+    /// peer_change_port: moves the pair's GCS socket (socket2) to a new
+    /// random free in-range port, so a stray source that keeps sending to
+    /// the old port is shaken off. The new port has no lock — it is
+    /// first-come with no IP restriction, like after peer_reset 'gcs'.
+    /// The unit side (socket1) stays put, so the drone needs no new
+    /// address. Emits 'changed' with the new sockets.
+    /// @returns {applied} (+ error no_ports when the range is full)
+    pub async fn peer_change_port(&self, p_account: &Value, p_unit: &Value) -> Value {
+        let mut st = self.m.m_state.lock().await;
+        let Some(v_pair) = st.m_pairs.get(&pair_key(p_account, p_unit)).cloned() else {
+            return json!({ "applied": false });
+        };
+        // bind the new port first: the old socket2 keeps serving if the
+        // range turns out to be exhausted
+        let Some(v_bound) = self.alloc_and_bind(&mut st, 0) else {
+            st.reject("no_ports");
+            return json!({ "applied": false, "error": "no_ports" });
+        };
+        let v_task = {
+            let sh = &mut *shared_lock(&v_pair);
+            let v_task = sh.m_sides[1].close();
+            st.m_used_ports.remove(&sh.m_sides[1].m_port);
+            sh.m_sides[1].m_port = v_bound.m_port;
+            // the lock does not move with the port
+            let mut v_ctx = PolicyCtx::new(&mut sh.m_peers, self.now());
+            sh.m_policy.reset("gcs", &mut v_ctx);
+            v_task
+        };
+        join_all(v_task.into_iter().collect()).await;
+        let v_ok = self.attach_socket(&v_pair, 1, v_bound.m_sock);
+        let v_ev = {
+            let sh = &mut *shared_lock(&v_pair);
+            sh.m_ready &= v_ok;
+            PairEvent::Changed {
+                account: v_pair.m_account.clone(),
+                unit: v_pair.m_unit.clone(),
+                owner: sh.m_owner.clone(),
+                socket1: self.socket_config(&sh.m_sides[0]),
+                socket2: self.socket_config(&sh.m_sides[1]),
+            }
+        };
+        self.persist(&st);
+        self.emit(&v_ev);
+        json!({ "applied": true })
     }
 
     /// @returns {owner, online} of the pair, or None.
@@ -1345,19 +1393,34 @@ impl RelayPairs {
         v_port
     }
 
-    /// Reserves and binds a port: the requested one if free, otherwise the
-    /// next free in-range port. The bind result is the truth (another process
-    /// may hold a port we think is free). None when the range is exhausted.
+    /// Reserves and binds a port: the requested one if free, otherwise a
+    /// free in-range port picked at random — a moving cursor makes the next
+    /// port easy to guess for a stray source shaken off by peer_change_port.
+    /// The bind result is the truth (another process may hold a port we think
+    /// is free). None when the range is exhausted.
     fn alloc_and_bind(&self, st: &mut State, p_requested: u16) -> Option<Bound> {
         if p_requested != 0 && !st.m_used_ports.contains(&p_requested) {
             if let Some(v_res) = self.try_bind(st, p_requested) {
                 return Some(v_res);
             }
         }
-        let v_size = (self.m.m_port_hi - self.m.m_port_lo) as usize + 1;
-        for _ in 0..v_size {
-            let v_port = st.m_port_cursor;
-            st.m_port_cursor = if v_port >= self.m.m_port_hi { self.m.m_port_lo } else { v_port + 1 };
+        let v_size = (self.m.m_port_hi - self.m.m_port_lo) as u64 + 1;
+        // walk the range in a random order: a random start and a step
+        // coprime to the range size, so every port is tried exactly once
+        let mut v_rng = rand::thread_rng();
+        let v_start = v_rng.gen_range(0..v_size);
+        let v_step = match v_size {
+            1 => 1,
+            _ => (0..64)
+                .filter_map(|_| {
+                    let v_step = v_rng.gen_range(1..v_size);
+                    (gcd(v_step, v_size) == 1).then_some(v_step)
+                })
+                .next()
+                .unwrap_or(1),
+        };
+        for i in 0..v_size {
+            let v_port = self.m.m_port_lo + ((v_start + i * v_step) % v_size) as u16;
             if st.m_used_ports.contains(&v_port) {
                 continue;
             }

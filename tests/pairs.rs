@@ -95,22 +95,35 @@ async fn requested_ports_out_of_range_replaced_in_range_honoured_reuse_and_re_po
 async fn fixed_ports_are_ignored_when_allow_fixed_port_is_off() {
     let (v_engine, v_cfg) = make_engine(json!({ "allow_fixed_port": false }), EngineDeps::default());
     let (v_lo, _) = range(&v_cfg);
-    let v_r = v_engine.open(OpenParams::new("A", "u1").ports(v_lo + 9, 0)).await;
-    assert_eq!(v_r["en"], true);
-    assert_ne!(port_of(&v_r, "socket1"), v_lo + 9);
+    // the request is ignored, so socket1 is the random pick — it may still
+    // land on the requested port by chance. Close and reopen: an honoured
+    // request would take that port every single time.
+    let mut v_hits = 0;
+    for _ in 0..6 {
+        let v_r = v_engine.open(OpenParams::new("A", "u1").ports(v_lo + 9, 0)).await;
+        assert_eq!(v_r["en"], true);
+        if port_of(&v_r, "socket1") == v_lo + 9 {
+            v_hits += 1;
+        }
+        v_engine.close(&a("A"), &a("u1"), None).await;
+    }
+    assert!(v_hits < 6, "the requested port was taken every time — allow_fixed_port is off");
     v_engine.shutdown().await;
 }
 
 #[tokio::test]
 async fn a_port_held_by_another_process_is_skipped() {
     let (v_engine, v_cfg) = make_engine(json!({ "udp_port_range": port_block(3) }), EngineDeps::default());
-    let (v_lo, _) = range(&v_cfg);
+    let (v_lo, v_hi) = range(&v_cfg);
     let _v_squatter = std::net::UdpSocket::bind((HOST, v_lo)).unwrap();
     let v_r = v_engine.open(OpenParams::new("A", "u1").ports(v_lo, 0)).await;
     assert_eq!(v_r["en"], true);
-    let mut v_ports = [port_of(&v_r, "socket1"), port_of(&v_r, "socket2")];
-    v_ports.sort();
-    assert_eq!(v_ports, [v_lo + 1, v_lo + 2]);
+    let (v_p1, v_p2) = (port_of(&v_r, "socket1"), port_of(&v_r, "socket2"));
+    assert_ne!(v_p1, v_p2);
+    for v_port in [v_p1, v_p2] {
+        assert_ne!(v_port, v_lo, "bound the squatted port");
+        assert!(v_port > v_lo && v_port <= v_hi, "port {} in range", v_port);
+    }
     v_engine.shutdown().await;
 }
 
@@ -750,4 +763,93 @@ async fn tofu_a_restored_pin_drops_a_stranger_until_gcs_idle_release_s_has_passe
     assert_eq!(switched_json(&v_events).len(), 1);
     assert_eq!(switched_json(&v_events)[0]["reason"], "idle");
     v_second.shutdown().await;
+}
+
+// ----------------------------------------------------------------------
+// GL-0108: peer_change_port and random port allocation
+// ----------------------------------------------------------------------
+
+/// peer_change_port rebinds socket2 on a new in-range port and emits
+/// 'changed'; socket1 stays put so the drone needs no new address. The old
+/// port is dead and the new port has no lock: the first source there pins,
+/// whatever its IP, and the previous GCS is now the stranger.
+#[tokio::test]
+async fn peer_change_port_moves_socket2_to_a_new_unlocked_port_and_emits_changed() {
+    let (v_engine, v_cfg) = make_engine(json!({ "gcs_peer_policy": "tofu" }), EngineDeps::default());
+    let (v_lo, v_hi) = range(&v_cfg);
+    let v_events = record(&v_engine);
+    let v_drone = Udp::local().await;
+    let v_gcs = Udp::local().await;
+    let v_r = v_engine.open(OpenParams::new("A", "u1").owner("S1")).await;
+    let (v_s1, v_s2) = (port_of(&v_r, "socket1"), port_of(&v_r, "socket2"));
+    learn_peers(&v_engine, &v_r, &v_drone, &v_gcs).await;
+
+    assert_eq!(v_engine.peer_change_port(&a("A"), &a("u1")).await, json!({ "applied": true }));
+    let v_row = row(&v_engine, "u1").await;
+    let v_new = v_row["socket2"]["port"].as_u64().unwrap() as u16;
+    assert_ne!(v_new, v_s2);
+    assert!(v_new >= v_lo && v_new <= v_hi, "new port {} inside the range", v_new);
+    assert_eq!(v_row["socket1"]["port"], v_s1, "socket1 stays put");
+
+    let v_changed: Vec<Value> = v_events
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|e| matches!(e, PairEvent::Changed { .. }))
+        .map(|e| e.to_json())
+        .collect();
+    assert_eq!(
+        v_changed,
+        [json!({
+            "account": "A",
+            "unit": "u1",
+            "owner": "S1",
+            "socket1": { "address": HOST, "port": v_s1 },
+            "socket2": { "address": HOST, "port": v_new }
+        })]
+    );
+
+    // the old port no longer delivers to the drone
+    v_gcs.send(v_s2, "old-port").await;
+    sleep_ms(100).await;
+    assert!(!v_drone.has("old-port"));
+
+    // the new port has no lock: the first source pins, whatever its IP —
+    // a stranger on 127.0.0.2 gets in before the previous GCS
+    let v_stranger = Udp::bind("127.0.0.2").await;
+    v_stranger.send(v_new, "first-come").await;
+    assert!(v_drone.got("first-come", 2000).await);
+    assert_eq!(row(&v_engine, "u1").await["pinned"]["gcs"]["ip"], "127.0.0.2");
+
+    // drone traffic still flows — to the new source only
+    v_drone.send(v_s1, "telemetry").await;
+    assert!(v_stranger.got("telemetry", 2000).await);
+    sleep_ms(50).await;
+    assert!(!v_gcs.has("telemetry"));
+
+    // and the previous GCS is now the stranger
+    v_gcs.send(v_new, "old-gcs").await;
+    assert!(wait_for(|| async { rejected(&v_engine, "gcs_unpinned").await == 1 }, 2000).await);
+    sleep_ms(50).await;
+    assert!(!v_drone.has("old-gcs"));
+    v_engine.shutdown().await;
+}
+
+/// Unrequested ports come from a random pick, not a moving cursor — a stray
+/// source shaken off a port can't guess the next one.
+#[tokio::test]
+async fn unrequested_ports_are_not_handed_out_in_ascending_order() {
+    let (v_engine, _) = make_engine(json!({ "udp_port_range": port_block(20) }), EngineDeps::default());
+    let mut v_ports = Vec::new();
+    for i in 0..6 {
+        let v_r = v_engine.open(OpenParams::new("A", format!("u{}", i))).await;
+        assert_eq!(v_r["en"], true);
+        v_ports.push(port_of(&v_r, "socket1"));
+        v_ports.push(port_of(&v_r, "socket2"));
+    }
+    assert!(
+        !v_ports.windows(2).all(|w| w[1] > w[0]),
+        "12 ports dealt strictly ascending — that is a cursor, not a random pick"
+    );
+    v_engine.shutdown().await;
 }
