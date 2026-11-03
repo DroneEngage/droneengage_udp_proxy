@@ -90,6 +90,27 @@ socket2 only accepts the GCS that `gcs_peer_policy` allows.
 | `tofu` | the first source (ip:port) only, until `peer_reset {side:'gcs'}` — plus the two automatic moves below | `gcs_unpinned` |
 | `allowlist_then_tofu` (default when unset) | `allowlist` once the allowlist has entries, `tofu` before that | either |
 
+In plain words: `open` is the old free-for-all for closed networks.
+`allowlist` admits only IPs the owner named — for private setups where
+every GCS is known ahead of time. `tofu` trusts whoever speaks first and
+locks to them, with the operator deciding every later claimant.
+`allowlist_then_tofu` does `tofu` until the first `peer_allow` lands,
+then `allowlist` forever after.
+
+**Public servers ship `tofu`, not `allowlist_then_tofu`.** The comm
+server sends `peer_allow` for every GCS that joins the unit's group, so
+under `allowlist_then_tofu` the pair flips into `allowlist` as soon as
+one browser session exists — and a *locked* tofu GCS that is not itself
+allowlisted gets cut off mid-flight. Pure `tofu` ignores the allowlist
+entirely, so the lock-holder keeps the link and every stranger becomes
+a reported attempt instead. Private deployments that want a hard list
+can still pick `allowlist`.
+
+Note the `DEU1` unit token protects the **drone side only** — it stops
+strangers from opening socket1 and reading telemetry. Socket2 has no
+token (a stock QGC can't carry one); `gcs_peer_policy` is the only
+GCS-side defense, which is why `open` must not be used publicly.
+
 Dropped datagrams don't change socket2's peer, so an attacker can't redirect
 the telemetry either. `list` rows show the state in
 `pinned.gcs = {policy, mode, ip?, port?, allowlist?}`.
@@ -300,7 +321,7 @@ checkout root, so the shipped `./...` paths work as before.
 | `reaper_interval_s` | `60` | reaper period |
 | `owner_grace_s` | `120` | how long an owner's pairs keep forwarding after its control link drops |
 | `state_file` | `""` | lease file (e.g. `./data/leases.json`, relative to the working directory); empty = in-memory only |
-| `gcs_peer_policy` | `"open"` in the shipped file; `allowlist_then_tofu` when unset | GCS-side pinning, see above |
+| `gcs_peer_policy` | `"tofu"` in the shipped file; `allowlist_then_tofu` when unset | GCS-side pinning, see above |
 | `gcs_idle_release_s` | `30` | GCS silence after which a tofu pin is released to the next source; `0` = never |
 | `gcs_request_timeout_s` | `15` | how long a dropped GCS source's attempt waits before counting as a reject |
 | `gcs_reject_default_s` | `10` | reject duration when an attempt times out or `peer_reject` omits `secs` |

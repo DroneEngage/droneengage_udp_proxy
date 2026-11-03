@@ -267,7 +267,7 @@ mod tests {
         let v_cfg = Config::from_value(v_shipped, ".");
         assert_eq!(v_cfg.server_port, 9100);
         assert!(v_cfg.enable_ssl);
-        assert_eq!(v_cfg.gcs_peer_policy.as_deref(), Some("open"));
+        assert_eq!(v_cfg.gcs_peer_policy.as_deref(), Some("tofu"));
 
         let v_dir = tempfile::tempdir().unwrap();
         fs::write(
