@@ -289,15 +289,17 @@ impl GcsPolicy {
         let v_push = match &self.m_gcs_attempt {
             Some(v_att) if !v_att.pushed && v_att.src == p_from
                 && (self.m_gcs_last_attempt_push_ms == 0
-                    || v_now - self.m_gcs_last_attempt_push_ms >= ATTEMPT_PUSH_MIN_MS) => Some(v_att.others),
+                    || v_now - self.m_gcs_last_attempt_push_ms >= ATTEMPT_PUSH_MIN_MS) => {
+                Some((v_att.others, v_att.since_ms + self.m_cfg.request_timeout_ms))
+            }
             _ => None,
         };
-        if let Some(v_others) = v_push {
+        if let Some((v_others, v_until)) = v_push {
             self.m_gcs_last_attempt_push_ms = v_now;
             if let Some(v_att) = &mut self.m_gcs_attempt {
                 v_att.pushed = true;
             }
-            p_ctx.notify_gcs_attempt(v_others);
+            p_ctx.notify_gcs_attempt(v_others, v_until);
         }
         Verdict::drop(DROP_UNPINNED)
     }

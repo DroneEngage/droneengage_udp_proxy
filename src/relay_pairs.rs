@@ -118,7 +118,7 @@ pub struct PolicyCtx<'a> {
     m_now_ms: i64,
     m_changed: bool,
     m_gcs_switch: Option<String>,
-    m_gcs_attempt: Option<u64>,
+    m_gcs_attempt: Option<(u64, i64)>,
 }
 
 impl<'a> PolicyCtx<'a> {
@@ -159,13 +159,14 @@ impl<'a> PolicyCtx<'a> {
     }
 
     /// The policy recorded a new waiting connection attempt (GL-0106):
-    /// the engine emits gcs_attempt with the datagram's source and the
-    /// count of other sources seen meanwhile.
-    pub fn notify_gcs_attempt(&mut self, p_others: u64) {
-        self.m_gcs_attempt = Some(p_others);
+    /// the engine emits gcs_attempt with the datagram's source, the
+    /// count of other sources seen meanwhile and the request's expiry
+    /// (engine ms), so a webclient can show a countdown.
+    pub fn notify_gcs_attempt(&mut self, p_others: u64, p_until_ms: i64) {
+        self.m_gcs_attempt = Some((p_others, p_until_ms));
     }
 
-    pub fn gcs_attempt(&self) -> Option<u64> {
+    pub fn gcs_attempt(&self) -> Option<(u64, i64)> {
         self.m_gcs_attempt
     }
 }
@@ -238,7 +239,7 @@ pub enum PairEvent {
     Recreated { account: Value, unit: Value, owner: Option<String>, reason: String, ready: bool },
     Changed { account: Value, unit: Value, owner: Option<String>, socket1: Value, socket2: Value },
     GcsSwitched { account: Value, unit: Value, owner: Option<String>, from_ip: String, from_port: u16, reason: String },
-    GcsAttempt { account: Value, unit: Value, owner: Option<String>, from_ip: String, from_port: u16, others: u64 },
+    GcsAttempt { account: Value, unit: Value, owner: Option<String>, from_ip: String, from_port: u16, others: u64, until_ms: i64 },
 }
 
 impl PairEvent {
@@ -283,10 +284,11 @@ impl PairEvent {
                 m.insert("from_port".into(), json!(from_port));
                 m.insert("reason".into(), json!(reason));
             }
-            PairEvent::GcsAttempt { from_ip, from_port, others, .. } => {
+            PairEvent::GcsAttempt { from_ip, from_port, others, until_ms, .. } => {
                 m.insert("from_ip".into(), json!(from_ip));
                 m.insert("from_port".into(), json!(from_port));
                 m.insert("others".into(), json!(others));
+                m.insert("until_ms".into(), json!(until_ms));
             }
         }
         Value::Object(m)
@@ -1678,12 +1680,12 @@ impl RelayPairs {
             if let Some(r) = v_reject {
                 sh.reject(&r);
             }
-            (v_changed, v_switch.map(|r| (r, sh.m_owner.clone())), v_attempt.map(|o| (o, sh.m_owner.clone())))
+            (v_changed, v_switch.map(|r| (r, sh.m_owner.clone())), v_attempt.map(|a| (a.0, a.1, sh.m_owner.clone())))
         };
         if v_changed {
             self.persist_needed();
         }
-        if let Some((v_others, v_owner)) = v_attempt {
+        if let Some((v_others, v_until_ms, v_owner)) = v_attempt {
             self.emit(&PairEvent::GcsAttempt {
                 account: p_pair.m_account.clone(),
                 unit: p_pair.m_unit.clone(),
@@ -1691,6 +1693,7 @@ impl RelayPairs {
                 from_ip: p_from.ip().to_string(),
                 from_port: p_from.port(),
                 others: v_others,
+                until_ms: v_until_ms,
             });
         }
         if let Some((v_reason, v_owner)) = v_switch {
