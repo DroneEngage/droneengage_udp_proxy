@@ -980,7 +980,7 @@ async fn peer_reject_is_owner_only_rejects_by_ip_and_pushes_gcs_attempt() {
         .request("peer_reject", json!({ "account": "A", "unit": "u1", "ip": "127.0.0.2", "secs": 60 }))
         .await
         .unwrap();
-    assert_eq!(v_ok["ms"], json!({ "applied": true }));
+    assert_eq!(v_ok["ms"], json!({ "applied": true, "secs": 60.0 }));
 
     // rejected by IP: the same source and a new port both drop silently
     let v_stranger2 = Udp::bind("127.0.0.2").await;
@@ -1046,7 +1046,7 @@ async fn peer_switch_and_peer_kick_are_owner_only_and_push_gcs_switched() {
     assert_eq!(v_again["ms"], json!({ "applied": false }));
 
     let v_kick = v_env.x.request("peer_kick", json!({ "account": "A", "unit": "u1", "secs": 60 })).await.unwrap();
-    assert_eq!(v_kick["ms"], json!({ "applied": true }));
+    assert_eq!(v_kick["ms"], json!({ "applied": true, "secs": 60.0 }));
     assert!(
         wait_for(|| async {
             v_env.x.pushes().iter().any(|m| m["mt"] == "gcs_switched" && m["ms"]["reason"] == "kicked"

@@ -947,7 +947,7 @@ impl RelayPairs {
             let mut v_ctx = PolicyCtx::new(&mut sh.m_peers, self.now());
             sh.m_policy.reject(v_ip, v_until, &mut v_ctx)
         };
-        json!({ "applied": v_applied })
+        json!({ "applied": v_applied, "secs": (v_until - self.now()) as f64 / 1000.0 })
     }
 
     /// Shared secs parsing for peer_reject/peer_kick: default
@@ -1032,7 +1032,7 @@ impl RelayPairs {
                 reason: v_reason,
             });
         }
-        json!({ "applied": true })
+        json!({ "applied": true, "secs": (v_until - self.now()) as f64 / 1000.0 })
     }
 
     /// @returns {owner, online} of the pair, or None.
