@@ -626,7 +626,11 @@ async fn tofu_a_stranger_is_dropped_while_the_pinned_gcs_was_heard_inside_gcs_id
     v_stranger.send(v_s2, "stranger").await;
     assert!(wait_for(|| async { rejected(&v_engine, "gcs_unpinned").await == 1 }, 2000).await);
     assert_eq!(row(&v_engine, "u1").await["pinned"]["gcs"]["port"], v_gcs.port(), "pin kept inside the window");
-    assert!(switched_json(&v_events).is_empty(), "no switch inside the window");
+    // the pin's own first_come push (SL-0187) is the only switch event -
+    // the stranger moved nothing
+    let v_sw = switched_json(&v_events);
+    assert_eq!(v_sw.len(), 1, "no switch inside the window");
+    assert_eq!(v_sw[0]["reason"], "first_come");
 
     // a datagram from the pin itself refreshes the window
     v_gcs.send(v_s2, "still-here").await;
@@ -671,6 +675,14 @@ async fn tofu_after_gcs_idle_release_s_a_new_source_takes_the_lock_while_the_dro
             "account": "A",
             "unit": "u1",
             "owner": "S1",
+            "from_ip": "127.0.0.1",
+            "from_port": v_gcs.port(),
+            "reason": "first_come"
+        }),
+        json!({
+            "account": "A",
+            "unit": "u1",
+            "owner": "S1",
             "from_ip": "127.0.0.2",
             "from_port": v_stranger.port(),
             "reason": "idle"
@@ -710,6 +722,14 @@ async fn tofu_a_same_ip_return_moves_the_lock_immediately_with_reason_same_ip() 
     assert_eq!(
         switched_json(&v_events),
         [json!({
+            "account": "A",
+            "unit": "u1",
+            "owner": "S1",
+            "from_ip": "127.0.0.1",
+            "from_port": v_gcs.port(),
+            "reason": "first_come"
+        }),
+        json!({
             "account": "A",
             "unit": "u1",
             "owner": "S1",
@@ -1095,9 +1115,11 @@ async fn peer_switch_moves_the_lock_to_the_waiting_attempt_and_back() {
     assert!(v_row["pinned"]["gcs"].get("attempt").is_none(), "waiting request cleared");
     assert_eq!(v_row["socket2"]["peer"]["port"], v_stranger.port() as i64);
     let v_sw = switched_json(&v_events);
-    assert_eq!(v_sw.len(), 1);
-    assert_eq!(v_sw[0]["reason"], "approved");
-    assert_eq!(v_sw[0]["from_ip"], "127.0.0.2");
+    // the initial pin's first_come push (SL-0187) precedes the approved one
+    assert_eq!(v_sw.len(), 2);
+    assert_eq!(v_sw[0]["reason"], "first_come");
+    assert_eq!(v_sw[1]["reason"], "approved");
+    assert_eq!(v_sw[1]["from_ip"], "127.0.0.2");
 
     // telemetry now goes to the new pin only; the old GCS is a stranger
     v_drone.send(port_of(&v_r, "socket1"), "tlm-1").await;
@@ -1118,7 +1140,7 @@ async fn peer_switch_moves_the_lock_to_the_waiting_attempt_and_back() {
     assert_eq!(v_rep["applied"], true);
     v_drone.send(port_of(&v_r, "socket1"), "tlm-2").await;
     assert!(v_gcs1.got("tlm-2", 2000).await);
-    assert_eq!(switched_json(&v_events).len(), 2);
+    assert_eq!(switched_json(&v_events).len(), 3);
     v_engine.shutdown().await;
 }
 
@@ -1185,10 +1207,12 @@ async fn peer_kick_rejects_the_current_gcs_and_frees_the_lock_for_the_next_sourc
     let v_rep = v_engine.peer_kick(&a("A"), &a("u1"), Some(&json!(60))).await;
     assert_eq!(v_rep["applied"], true);
     let v_sw = switched_json(&v_events);
-    assert_eq!(v_sw.len(), 1);
-    assert_eq!(v_sw[0]["reason"], "kicked");
-    assert_eq!(v_sw[0]["from_ip"], "127.0.0.1");
-    assert_eq!(v_sw[0]["from_port"], v_gcs.port() as i64);
+    // the initial pin's first_come push (SL-0187) precedes the kicked one
+    assert_eq!(v_sw.len(), 2);
+    assert_eq!(v_sw[0]["reason"], "first_come");
+    assert_eq!(v_sw[1]["reason"], "kicked");
+    assert_eq!(v_sw[1]["from_ip"], "127.0.0.1");
+    assert_eq!(v_sw[1]["from_port"], v_gcs.port() as i64);
     let v_row = row(&v_engine, "u1").await;
     assert!(v_row["pinned"]["gcs"].get("ip").is_none(), "lock freed");
     assert_eq!(v_row["socket2"]["peer"], Value::Null, "peer cleared");

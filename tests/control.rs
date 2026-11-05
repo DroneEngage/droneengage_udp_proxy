@@ -159,15 +159,18 @@ async fn owner_lost_pair_keeps_forwarding_for_owner_grace_s_then_closes_with_own
     v_relay.pairs.reap().await;
     assert_eq!(v_relay.pairs.stats().await["pairs"], 1);
     assert_forwards(&v_udp, &v_open["ms"], "grace").await;
-    assert!(v_y.pushes().is_empty());
+    // the first pin pushes gcs_switched first_come (SL-0187) - what
+    // matters here is that no `closed` arrived yet
+    assert!(!v_y.pushes().iter().any(|m| m["mt"] == "closed"));
 
     // past the grace: closed, pushed with reason owner_lost
     v_clock.advance(1000);
     v_relay.pairs.reap().await;
     assert_eq!(v_relay.pairs.stats().await["pairs"], 0);
-    assert!(wait_for(|| async { v_y.pushes().len() == 1 }, 2000).await);
-    assert_eq!(v_y.pushes()[0]["mt"], "closed");
-    assert_eq!(v_y.pushes()[0]["ms"], json!({ "account": "A", "unit": "u1", "owner": "X", "reason": "owner_lost" }));
+    assert!(wait_for(|| async { v_y.pushes().iter().any(|m| m["mt"] == "closed") }, 2000).await);
+    let v_pushes = v_y.pushes();
+    let v_closed = v_pushes.iter().find(|m| m["mt"] == "closed").unwrap();
+    assert_eq!(v_closed["ms"], json!({ "account": "A", "unit": "u1", "owner": "X", "reason": "owner_lost" }));
     v_y.close().await;
     v_relay.stop().await;
 }
@@ -586,7 +589,13 @@ async fn tofu_a_same_ip_source_on_a_new_port_takes_the_lock_and_pushes_gcs_switc
         "gcs_switched pushed"
     );
     let v_pushes = v_env.x.pushes();
-    let v_ms = v_pushes.iter().find(|m| m["mt"] == "gcs_switched").unwrap()["ms"].clone();
+    // the first pin now also pushes gcs_switched (reason first_come,
+    // SL-0187) - pick the same_ip one
+    let v_ms = v_pushes
+        .iter()
+        .find(|m| m["mt"] == "gcs_switched" && m["ms"]["reason"] == "same_ip")
+        .unwrap()["ms"]
+        .clone();
     assert_eq!(
         v_ms,
         json!({

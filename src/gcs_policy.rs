@@ -52,6 +52,9 @@ pub const SWITCH_IDLE: &str = "idle";
 /// gcs_switched reasons for the operator commands (GL-0107)
 pub const SWITCH_APPROVED: &str = "approved";
 pub const SWITCH_KICKED: &str = "kicked";
+/// gcs_switched reason when a pin appears from nothing: the first
+/// source to knock after open/reset/change_port (SL-0187)
+pub const SWITCH_FIRST_COME: &str = "first_come";
 /// drop reason for sources rejected by peer_reject or a timed-out attempt
 pub const DROP_REJECTED: &str = "gcs_rejected";
 /// at most one gcs_attempt push per this many ms per pair
@@ -346,6 +349,11 @@ impl PairPolicy for GcsPolicy {
                         self.m_gcs_last_heard_ms = p_ctx.now_ms();
                         self.m_gcs_attempt = None;
                         p_ctx.notify_change();
+                        // SL-0187: a pin that appears from nothing is a
+                        // switch like approve/kick/idle - without the push
+                        // the operator only learns the lock landed by
+                        // polling `list`
+                        p_ctx.notify_gcs_switch(SWITCH_FIRST_COME);
                     }
                     Some(v_pin) if v_pin != p_from => {
                         let v_reason = if v_pin.ip() == p_from.ip() {
@@ -592,5 +600,23 @@ mod tests {
         q.import(&exported, &mut ctx2);
         assert_eq!(q.m_token, Some(tk));
         assert_eq!(ctx2.get_peer(SIDE_UNIT), Some(addr("1.1.1.1:5")));
+    }
+
+    #[test]
+    fn first_come_pin_pushes_gcs_switched() {
+        // SL-0187: a pin that appears from nothing (first knock after
+        // open/reset/change_port) must still tell the operator - before
+        // this, only notify_change ran and no push went out.
+        let v_cfg = GcsRejectCfg { request_timeout_ms: 15_000, reject_default_ms: 10_000, reject_max_ms: 3_600_000, max_rejects: 32 };
+        let mut p = GcsPolicy::new(&json!({}), Some("tofu"), 30_000, v_cfg);
+        let mut peers = [None, None];
+        let mut ctx = PolicyCtx::new(&mut peers, 1_000);
+        assert_eq!(p.hook(SIDE_GCS, addr("10.0.0.1:9"), b"\xfdmav", &mut ctx), Verdict::Forward);
+        assert_eq!(ctx.gcs_switch(), Some(SWITCH_FIRST_COME));
+        // the pin is taken: a different source waits as an attempt,
+        // not another switch
+        let mut ctx2 = PolicyCtx::new(&mut peers, 2_000);
+        assert_eq!(p.hook(SIDE_GCS, addr("10.0.0.2:9"), b"\xfdmav", &mut ctx2), Verdict::drop(DROP_UNPINNED));
+        assert_eq!(ctx2.gcs_switch(), None);
     }
 }
