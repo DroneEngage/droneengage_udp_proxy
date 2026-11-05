@@ -360,11 +360,19 @@ fn a_crash_in_the_middle_of_writes_leaves_a_complete_readable_previous_state_fil
                 o.lock().unwrap().push_str(&format!("{}\n", l));
             }
         });
-        // let it complete at least one write, then kill it at a random point mid-loop
-        let v_end = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        // let it complete at least one write, then kill it at a random
+        // point mid-loop. The first 1 MB save is fast on an idle box but
+        // a full cargo run can starve the child for >10s; fail loudly
+        // instead of asserting on a file that has no write at all.
+        let v_end = std::time::Instant::now() + std::time::Duration::from_secs(60);
         while !v_out.lock().unwrap().contains("W1\n") && std::time::Instant::now() < v_end {
             std::thread::sleep(std::time::Duration::from_millis(2));
         }
+        assert!(
+            v_out.lock().unwrap().contains("W1\n"),
+            "the stress child finished no write in 60s:\n{}",
+            v_out.lock().unwrap()
+        );
         std::thread::sleep(std::time::Duration::from_millis(5 + rand::thread_rng().gen_range(0..40)));
         v_child.kill().unwrap();
         v_child.wait().unwrap();
