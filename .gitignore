@@ -7,3 +7,4 @@ data/
 ssl_local/
 s2s_shared_secret.key
 node_modules/
+.playwright-mcp/
