@@ -1,6 +1,6 @@
 [package]
 name = "droneengage-udp-proxy"
-version = "0.2.0"
+version = "0.2.1"
 edition = "2021"
 description = "DroneEngage standalone UDP relay server (MAVLink relay between de_mavlink and a third-party GCS)."
 license = "UNLICENSED"
