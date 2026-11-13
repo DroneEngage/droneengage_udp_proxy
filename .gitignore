@@ -8,3 +8,7 @@ ssl_local/
 s2s_shared_secret.key
 node_modules/
 .playwright-mcp/
+
+# never publish: private keys, per-machine config, shared secrets
+.env.local
+*_private.pem
